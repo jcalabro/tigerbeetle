@@ -49,13 +49,18 @@ const State128L = struct {
 
         const tmp = blocks[7];
 
-        inline for ([_]usize{ 7, 6, 5, 4, 3, 2, 1 }) |i| {
-            blocks[i] = blocks[i - 1].encrypt(blocks[i]);
-        }
-
-        blocks[0] = tmp.encrypt(blocks[0]);
-        blocks[0] = blocks[0].xorBlocks(d1);
-        blocks[4] = blocks[4].xorBlocks(d2);
+        // Using XOR associativity of AES round key addition:
+        //   AESEnc(s[i-1], s[i]) ^ d == AESEnc(s[i-1], d) ^ s[i]
+        // Taking s[0] and s[4] out of the AES round key input breaks the 5-cycle
+        // self-loop (vaesenc + vxor) on lanes 0 and 4 down to a 1-cycle vxor.
+        blocks[7] = blocks[6].encrypt(blocks[7]);
+        blocks[6] = blocks[5].encrypt(blocks[6]);
+        blocks[5] = blocks[4].encrypt(blocks[5]);
+        blocks[4] = blocks[3].encrypt(d2).xorBlocks(blocks[4]);
+        blocks[3] = blocks[2].encrypt(blocks[3]);
+        blocks[2] = blocks[1].encrypt(blocks[2]);
+        blocks[1] = blocks[0].encrypt(blocks[1]);
+        blocks[0] = tmp.encrypt(d1).xorBlocks(blocks[0]);
     }
 
     inline fn update(state: *State128L, d1: AesBlock, d2: AesBlock) void {
@@ -81,6 +86,14 @@ const State128L = struct {
         var blocks = state.blocks;
         const end = src.len - src.len % 32;
         var i: usize = 0;
+        while (i + 128 <= end) : (i += 128) {
+            inline for (0..4) |k| {
+                const input: *align(1) const [32]u8 = @ptrCast(src.ptr + i + k * 32);
+                const msg0 = AesBlock.fromBytes(input[0..16]);
+                const msg1 = AesBlock.fromBytes(input[16..32]);
+                update_blocks(&blocks, msg0, msg1);
+            }
+        }
         while (i < end) : (i += 32) {
             const input: *align(1) const [32]u8 = @ptrCast(src.ptr + i);
             // Same as in `absorb()`.
