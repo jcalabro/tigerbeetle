@@ -39,7 +39,7 @@ pub fn TournamentTreeType(comptime Key: type, contestants_max: comptime_int) typ
         direction: Direction,
 
         pub const node_count_max: u32 = std.math.ceilPowerOfTwoAssert(u32, contestants_max);
-        const height_max = std.math.log2_int(u32, node_count_max);
+        pub const height_max = std.math.log2_int(u32, node_count_max);
         const sentinel_key = std.math.maxInt(Key);
 
         pub const Node = struct {
@@ -142,6 +142,17 @@ pub fn TournamentTreeType(comptime Key: type, contestants_max: comptime_int) typ
             }
         }
 
+        pub inline fn pop_winner_comptime(
+            tree: *TournamentTree,
+            entrant: ?Key,
+            comptime direction: Direction,
+            comptime height: u32,
+        ) void {
+            assert(tree.direction == direction);
+            assert(tree.height == height);
+            pop_winner_impl(tree, entrant, direction, height);
+        }
+
         inline fn pop_winner_impl(
             tree: *TournamentTree,
             entrant: ?Key,
@@ -182,19 +193,29 @@ pub fn TournamentTreeType(comptime Key: type, contestants_max: comptime_int) typ
         /// In ascending mode, sentinel_key (maxInt) naturally loses on `<` so no
         /// explicit sentinel checks are needed. In descending mode, maxInt would
         /// incorrectly "win" on `>`, so explicit sentinel checks are required.
-        inline fn beats(a_key: Key, a_id: u32, b_key: Key, b_id: u32, direction: Direction) bool {
-            const id_lt: u1 = @intFromBool(a_id < b_id);
-            const keys_eq: u1 = @intFromBool(a_key == b_key);
-            const eq_and_id_wins: u1 = keys_eq & id_lt;
+        inline fn beats(
+            a_key: Key,
+            a_id: u32,
+            b_key: Key,
+            b_id: u32,
+            direction: Direction,
+        ) bool {
+            // Pack (key, id) into a word-aligned wide unsigned integer so lexicographical
+            // comparison `(a_key < b_key) or (a_key == b_key and a_id < b_id)` compiles to a
+            // single `cmp`/`sbb` chain with zero cross-limb shifts and no separate equality check.
+            const shift = comptime if (@bitSizeOf(Key) >= 64) 64 else 32;
+            const WideKey = std.meta.Int(.unsigned, @bitSizeOf(Key) + shift);
 
             if (direction == .ascending) {
-                const key_lt: u1 = @intFromBool(a_key < b_key);
-                return (key_lt | eq_and_id_wins) == 1;
+                const a_wide: WideKey = (@as(WideKey, a_key) << shift) | a_id;
+                const b_wide: WideKey = (@as(WideKey, b_key) << shift) | b_id;
+                return a_wide < b_wide;
             } else {
-                const key_gt: u1 = @intFromBool(a_key > b_key);
+                const a_wide: WideKey = (@as(WideKey, a_key) << shift) | ~a_id;
+                const b_wide: WideKey = (@as(WideKey, b_key) << shift) | ~b_id;
                 const b_is_sentinel: u1 = @intFromBool(b_id == Node.id_sentinel);
                 const a_is_sentinel: u1 = @intFromBool(a_id == Node.id_sentinel);
-                const key_wins: u1 = key_gt | eq_and_id_wins;
+                const key_wins: u1 = @intFromBool(a_wide > b_wide);
                 return (b_is_sentinel | ((1 - a_is_sentinel) & key_wins)) == 1;
             }
         }

@@ -448,7 +448,7 @@ pub fn log_with_timestamp(
 /// that:
 ///   - `T` doesn't have any non-deterministic padding,
 ///   - `T` doesn't embed any pointers.
-pub fn equal_bytes(comptime T: type, a: *const T, b: *const T) bool {
+pub inline fn equal_bytes(comptime T: type, a: *const T, b: *const T) bool {
     comptime assert(has_unique_representation(T));
     comptime assert(!has_pointers(T));
     comptime assert(@sizeOf(T) * 8 == @bitSizeOf(T));
@@ -473,12 +473,11 @@ pub fn equal_bytes(comptime T: type, a: *const T, b: *const T) bool {
 
     assert(a_words.len == b_words.len);
 
-    var total: Word = 0;
     for (a_words, b_words) |a_word, b_word| {
-        total |= a_word ^ b_word;
+        if (a_word != b_word) return false;
     }
 
-    return total == 0;
+    return true;
 }
 
 fn has_pointers(comptime T: type) bool {

@@ -59,6 +59,16 @@ pub fn CacheMapType(
             map_load_percentage_max,
         );
 
+        const KeyAdapter = struct {
+            pub inline fn eql(_: @This(), key: Key, value: Value) bool {
+                return key == key_from_value(&value);
+            }
+
+            pub inline fn hash(_: @This(), key: Key) u64 {
+                return stdx.hash_inline(key);
+            }
+        };
+
         pub const Options = struct {
             cache_value_count_max: u32,
             stash_value_count_max: u32,
@@ -154,9 +164,62 @@ pub fn CacheMapType(
             return self.get(key) != null;
         }
 
+        pub inline fn prefetch_key(
+            self: *const CacheMap,
+            key: Key,
+            comptime rw: std.builtin.PrefetchOptions.Rw,
+        ) void {
+            if (self.cache) |*cache| {
+                cache.prefetch_key(key);
+                return;
+            }
+            const it = self.stash.keyIterator();
+            if (it.len == 0) return;
+            const h = stdx.hash_inline(key);
+            const idx: usize = @truncate(h & (it.len - 1));
+            @prefetch(&it.metadata[idx], .{ .rw = rw, .locality = 1, .cache = .data });
+        }
+
+        pub inline fn prefetch_value(
+            self: *const CacheMap,
+            key: Key,
+            comptime rw: std.builtin.PrefetchOptions.Rw,
+        ) void {
+            if (self.cache) |*cache| {
+                cache.prefetch_value(key, rw);
+                return;
+            }
+            if (rw == .write) {
+                const it = self.stash.keyIterator();
+                if (it.len == 0) return;
+                const mask = it.len - 1;
+                const h = stdx.hash_inline(key);
+                var idx: usize = @truncate(h & mask);
+                // Probe the L1-hot metadata to prefetch the actual target insertion slot
+                // (avoiding wasted RFO prefetches on colliding occupied slots).
+                inline for (0..8) |_| {
+                    if (!it.metadata[idx].isUsed()) break;
+                    idx = (idx + 1) & mask;
+                }
+                const slot_ptr: [*]const u8 = @ptrCast(&it.items[idx]);
+                @prefetch(slot_ptr, .{ .rw = .write, .locality = 1, .cache = .data });
+                if (comptime @sizeOf(Value) > 64) {
+                    @prefetch(slot_ptr + 64, .{ .rw = .write, .locality = 1, .cache = .data });
+                }
+            }
+        }
+
+        pub inline fn record_scope_restore(self: *CacheMap, existing: *const Value) void {
+            assert(!tombstone(existing));
+            if (self.scope_is_active) {
+                self.scope_rollback_log.appendAssumeCapacity(.{ .restore = existing.* });
+            }
+        }
+
         pub fn get(self: *const CacheMap, key: Key) ?*Value {
             return (if (self.cache) |*cache| cache.get(key) else null) orelse stash: {
-                if (self.stash.getKeyPtr(tombstone_from_key(key))) |object| {
+                if (self.stash.count() == 0) break :stash null;
+                if (self.stash.getKeyPtrAdapted(key, KeyAdapter{})) |object| {
                     // Deleted keys are represented as tombstones in the stash.
                     break :stash if (tombstone(object)) null else object;
                 }
@@ -174,7 +237,8 @@ pub fn CacheMapType(
                     return .{ .found = object };
                 }
             }
-            if (self.stash.getKeyPtr(tombstone_from_key(key))) |object| {
+            if (self.stash.count() == 0) return .not_found;
+            if (self.stash.getKeyPtrAdapted(key, KeyAdapter{})) |object| {
                 // Deleted keys are represented as tombstones in the stash.
                 return if (tombstone(object)) .tombstone else .{ .found = object };
             }
@@ -193,7 +257,32 @@ pub fn CacheMapType(
             return self.options.cache_value_count_max;
         }
 
+        /// Updates an existing non-tombstone entry returned by `get()` in place without
+        /// re-hashing or re-searching the cache/stash.
+        pub inline fn update_existing(
+            self: *CacheMap,
+            existing: *Value,
+            new: *const Value,
+        ) void {
+            assert(key_from_value(existing) == key_from_value(new));
+            assert(!tombstone(existing) and !tombstone(new));
+            if (self.scope_is_active) {
+                self.scope_rollback_log.appendAssumeCapacity(.{ .restore = existing.* });
+            }
+            existing.* = new.*;
+        }
+
         pub fn upsert(self: *CacheMap, value: *const Value) void {
+            if (!self.scope_is_active and self.cache == null) {
+                defer assert(self.stash.count() <= self.options.stash_value_count_max);
+                const gop = self.stash.getOrPutAssumeCapacityAdapted(
+                    key_from_value(value),
+                    KeyAdapter{},
+                );
+                gop.key_ptr.* = value.*;
+                return;
+            }
+
             const updated = self.fetch_upsert(value);
 
             // When upserting into a scope:

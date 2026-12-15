@@ -48,6 +48,9 @@ pub const IO = struct {
 
     run_for_ns_active: bool = false,
 
+    /// Reusable CQE scratch buffer for `flush_completions` (never called re-entrantly).
+    cqes: [256]io_uring_cqe = undefined,
+
     pub fn init(entries: u12, flags: u32, io_std: ?std.Io) !IO {
         errdefer |err| switch (err) {
             error.SystemOutdated => {
@@ -177,14 +180,13 @@ pub const IO = struct {
 
     /// Copy completions out of the ring and into `self.completed`.
     fn flush_completions(self: *IO, wait_nr: u32) !void {
-        var cqes: [256]io_uring_cqe = undefined;
         while (true) {
-            const completed = self.ring.copy_cqes(&cqes, wait_nr) catch |err| switch (err) {
+            const completed = self.ring.copy_cqes(&self.cqes, wait_nr) catch |err| switch (err) {
                 error.SignalInterrupt => continue,
                 else => return err,
             };
 
-            for (cqes[0..completed]) |cqe| {
+            for (self.cqes[0..completed]) |cqe| {
                 self.ios_in_kernel -= 1;
 
                 const completion: *Completion = @ptrFromInt(cqe.user_data);
