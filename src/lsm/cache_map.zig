@@ -59,6 +59,16 @@ pub fn CacheMapType(
             map_load_percentage_max,
         );
 
+        const KeyAdapter = struct {
+            pub inline fn eql(_: @This(), key: Key, value: Value) bool {
+                return key == key_from_value(&value);
+            }
+
+            pub inline fn hash(_: @This(), key: Key) u64 {
+                return stdx.hash_inline(key);
+            }
+        };
+
         pub const Options = struct {
             cache_value_count_max: u32,
             stash_value_count_max: u32,
@@ -156,7 +166,8 @@ pub fn CacheMapType(
 
         pub fn get(self: *const CacheMap, key: Key) ?*Value {
             return (if (self.cache) |*cache| cache.get(key) else null) orelse stash: {
-                if (self.stash.getKeyPtr(tombstone_from_key(key))) |object| {
+                if (self.stash.count() == 0) break :stash null;
+                if (self.stash.getKeyPtrAdapted(key, KeyAdapter{})) |object| {
                     // Deleted keys are represented as tombstones in the stash.
                     break :stash if (tombstone(object)) null else object;
                 }
@@ -174,7 +185,8 @@ pub fn CacheMapType(
                     return .{ .found = object };
                 }
             }
-            if (self.stash.getKeyPtr(tombstone_from_key(key))) |object| {
+            if (self.stash.count() == 0) return .not_found;
+            if (self.stash.getKeyPtrAdapted(key, KeyAdapter{})) |object| {
                 // Deleted keys are represented as tombstones in the stash.
                 return if (tombstone(object)) .tombstone else .{ .found = object };
             }
@@ -194,6 +206,16 @@ pub fn CacheMapType(
         }
 
         pub fn upsert(self: *CacheMap, value: *const Value) void {
+            if (!self.scope_is_active and self.cache == null) {
+                defer assert(self.stash.count() <= self.options.stash_value_count_max);
+                const gop = self.stash.getOrPutAssumeCapacityAdapted(
+                    key_from_value(value),
+                    KeyAdapter{},
+                );
+                gop.key_ptr.* = value.*;
+                return;
+            }
+
             const updated = self.fetch_upsert(value);
 
             // When upserting into a scope:
