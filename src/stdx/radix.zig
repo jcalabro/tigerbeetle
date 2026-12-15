@@ -47,7 +47,6 @@ fn radix_sort(
     values: []Value,
     values_scratch: []Value,
 ) void {
-    const count: u32 = @intCast(values.len);
     // Heuristic: use more bits for larger value sizes to reduce the number of passes.
     const radix_bits_heuristic = if (@sizeOf(Value) >= 128) 11 else 8;
     const radix_bits = @min(@bitSizeOf(Key), radix_bits_heuristic);
@@ -56,52 +55,237 @@ fn radix_sort(
     const radix_mask: u32 = radix_partitions - 1;
 
     const BitsKey = std.math.Log2Int(Key); // Used to shift the key for each pass.
+    comptime assert(radix_passes <= 32);
+
+    const can_use_byte_fused = comptime @bitSizeOf(Key) % 8 == 0 and
+        @import("builtin").cpu.arch.endian() == .little;
+
+    if (comptime radix_bits == 8 and can_use_byte_fused) {
+        radix_sort_byte_fused(Key, Value, key_from_value, values, values_scratch);
+        return;
+    }
+
+    // Pre-scan to detect already-sorted inputs and find which key bits vary.
+    // Exits early on uniform random keys once all passes are known active.
+    const first_key = key_from_value(&values[0]);
+    var diff: Key = 0;
+    var prev_key: Key = first_key;
+    var is_sorted = true;
+    for (values[1..]) |*value| {
+        const key = key_from_value(value);
+        diff |= key ^ first_key;
+        if (key < prev_key) is_sorted = false;
+        prev_key = key;
+        if (!is_sorted and diff == std.math.maxInt(Key)) break;
+    }
+    if (is_sorted) return;
+
+    var active_mask: u32 = 0;
+    inline for (0..radix_passes) |pass| {
+        const pass_bit_offset: BitsKey = @intCast(pass * radix_bits);
+        if (((diff >> pass_bit_offset) & radix_mask) != 0) {
+            active_mask |= @as(u32, 1) << @intCast(pass);
+        }
+    }
+    assert(active_mask != 0);
+
+    radix_sort_wide(
+        Key,
+        Value,
+        key_from_value,
+        radix_bits,
+        values,
+        values_scratch,
+        active_mask,
+    );
+}
+
+noinline fn radix_sort_wide(
+    comptime Key: type,
+    comptime Value: type,
+    comptime key_from_value: fn (*const Value) callconv(.@"inline") Key,
+    comptime radix_bits: comptime_int,
+    values: []Value,
+    values_scratch: []Value,
+    active_mask: u32,
+) void {
+    const count: u32 = @intCast(values.len);
+    const radix_passes = stdx.div_ceil(@bitSizeOf(Key), radix_bits);
+    const radix_partitions = 1 << radix_bits;
+    const radix_mask: u32 = radix_partitions - 1;
+    const BitsKey = std.math.Log2Int(Key);
+
     const Histograms: type = [radix_passes][radix_partitions]u32;
     comptime assert(@sizeOf(Histograms) <= 200 * stdx.KiB);
 
-    // Create histograms per radix pass in a single iteration over `values`.
-    var histograms: Histograms align(64) = @splat(@splat(0));
-    for (values) |*value| {
-        const key = key_from_value(value);
+    var histograms: Histograms align(64) = undefined;
+    if (active_mask == (@as(u64, 1) << radix_passes) - 1) {
+        @memset(&histograms, @splat(0));
+        for (values) |*value| {
+            const key = key_from_value(value);
+            inline for (0..radix_passes) |pass| {
+                const pass_bit_offset: BitsKey = @intCast(pass * radix_bits);
+                const partition_id: u32 = @intCast((key >> pass_bit_offset) & radix_mask);
+                histograms[pass][partition_id] +%= 1;
+            }
+        }
+    } else {
         inline for (0..radix_passes) |pass| {
-            const pass_bit_offset: BitsKey = @intCast(pass * radix_bits);
-            const partition_id: u32 = @intCast((key >> pass_bit_offset) & radix_mask);
-            histograms[pass][partition_id] += 1;
+            if ((active_mask & (@as(u32, 1) << @intCast(pass))) != 0) {
+                @memset(&histograms[pass], 0);
+            }
+        }
+        for (values) |*value| {
+            const key = key_from_value(value);
+            inline for (0..radix_passes) |pass| {
+                if ((active_mask & (@as(u32, 1) << @intCast(pass))) != 0) {
+                    const pass_bit_offset: BitsKey = @intCast(pass * radix_bits);
+                    const partition_id: u32 = @intCast((key >> pass_bit_offset) & radix_mask);
+                    histograms[pass][partition_id] +%= 1;
+                }
+            }
         }
     }
 
     var source: []Value = values;
     var target: []Value = values_scratch;
-    var target_offsets: [radix_partitions]u32 = @splat(0);
+    var target_offsets: [radix_partitions]u32 align(64) = undefined;
 
-    inline for (histograms[0..radix_passes], 0..radix_passes) |*histogram, pass| {
-        // Determine if a pass is trivial if exactly one partition has all `count` elements.
-        const pass_trivial: bool = for (histogram) |partition_count| {
-            if (partition_count == count) break true;
-        } else false;
-
-        if (!pass_trivial) {
-            // Build prefix sums.
+    inline for (0..radix_passes) |pass| {
+        if ((active_mask & (@as(u32, 1) << @intCast(pass))) != 0) {
+            const histogram = &histograms[pass];
             var next_offset: u32 = 0;
             for (0..radix_partitions) |partition_id| {
                 target_offsets[partition_id] = next_offset;
-                next_offset += histogram[partition_id];
+                next_offset +%= histogram[partition_id];
             }
+            assert(next_offset == count);
 
-            // Partitioning pass.
             const pass_bit_offset: BitsKey = @intCast(pass * radix_bits);
+            const target_ptr = target.ptr;
             for (source) |*value| {
                 const key: Key = key_from_value(value);
                 const partition_id: u32 = @intCast((key >> pass_bit_offset) & radix_mask);
 
-                target[target_offsets[partition_id]] = value.*;
-                target_offsets[partition_id] += 1;
+                const dst_idx = target_offsets[partition_id];
+                target_ptr[dst_idx] = value.*;
+                target_offsets[partition_id] = dst_idx +% 1;
             }
             std.mem.swap([]Value, &source, &target);
         }
     }
 
     // Copy the values back into the input buffer `values`.
+    if (values.ptr != source.ptr) {
+        stdx.copy_disjoint(.exact, Value, values, values_scratch);
+    }
+}
+
+/// Byte-aligned 8-bit LSD radix sort using only 2 KiB of L1-resident histogram memory by fusing
+/// the next active pass's histogram build into the current scatter pass, and skipping constant
+/// key bytes via a pre-scan that also detects already-sorted inputs.
+fn radix_sort_byte_fused(
+    comptime Key: type,
+    comptime Value: type,
+    comptime key_from_value: fn (*const Value) callconv(.@"inline") Key,
+    values: []Value,
+    values_scratch: []Value,
+) void {
+    const count: u32 = @intCast(values.len);
+    const radix_passes = @divExact(@bitSizeOf(Key), 8);
+    const BitsKey = std.math.Log2Int(Key);
+    const KeyBytes = [radix_passes]u8;
+    comptime assert(@sizeOf(KeyBytes) == @sizeOf(Key));
+    comptime assert(radix_passes <= 32);
+
+    var histograms: [2][256]u32 align(64) = .{ @splat(0), @splat(0) };
+
+    // Single pre-scan: check sortedness, compute varying bitmask, and speculatively populate
+    // pass 0's histogram (active in almost all unsorted inputs).
+    const first_key = key_from_value(&values[0]);
+    histograms[0][@as(u8, @truncate(first_key))] = 1;
+    var diff: Key = 0;
+    var prev_key: Key = first_key;
+    var is_sorted = true;
+    for (values[1..]) |*value| {
+        const key = key_from_value(value);
+        diff |= key ^ first_key;
+        if (key < prev_key) is_sorted = false;
+        prev_key = key;
+        histograms[0][@as(u8, @truncate(key))] +%= 1;
+    }
+    if (is_sorted) return;
+
+    var active_mask: u32 = 0;
+    const diff_bytes: KeyBytes = @bitCast(diff);
+    inline for (0..radix_passes) |pass| {
+        if (diff_bytes[pass] != 0) {
+            active_mask |= @as(u32, 1) << @intCast(pass);
+        }
+    }
+    assert(active_mask != 0);
+
+    var hist_cur: usize = 0;
+    const first_pass: usize = @ctz(active_mask);
+    if (first_pass != 0) {
+        // Rare case: byte 0 was constant; populate histogram for the actual first active pass.
+        @memset(&histograms[0], 0);
+        for (values) |*value| {
+            const key_bytes: KeyBytes = @bitCast(key_from_value(value));
+            histograms[0][key_bytes[first_pass]] +%= 1;
+        }
+    }
+
+    var source: []Value = values;
+    var target: []Value = values_scratch;
+    var target_offsets: [256]u32 align(64) = undefined;
+
+    inline for (0..radix_passes) |pass| {
+        const pass_bit: u32 = @as(u32, 1) << @intCast(pass);
+        if ((active_mask & pass_bit) != 0) {
+            const histogram = &histograms[hist_cur];
+            var next_offset: u32 = 0;
+            for (0..256) |partition_id| {
+                target_offsets[partition_id] = next_offset;
+                next_offset +%= histogram[partition_id];
+            }
+            assert(next_offset == count);
+
+            const remaining_mask: u32 = active_mask & ~((pass_bit << 1) -% 1);
+            const pass_bit_offset: BitsKey = @intCast(pass * 8);
+            const target_ptr = target.ptr;
+
+            if (remaining_mask != 0) {
+                const next_pass: usize = @ctz(remaining_mask);
+                const hist_next = hist_cur ^ 1;
+                @memset(&histograms[hist_next], 0);
+                const next_histogram = &histograms[hist_next];
+
+                for (source) |*value| {
+                    const key: Key = key_from_value(value);
+                    const partition_id: u8 = @truncate(key >> pass_bit_offset);
+                    const key_bytes: KeyBytes = @bitCast(key);
+                    next_histogram[key_bytes[next_pass]] +%= 1;
+
+                    const dst_idx = target_offsets[partition_id];
+                    target_ptr[dst_idx] = value.*;
+                    target_offsets[partition_id] = dst_idx +% 1;
+                }
+                hist_cur = hist_next;
+            } else {
+                for (source) |*value| {
+                    const key: Key = key_from_value(value);
+                    const partition_id: u8 = @truncate(key >> pass_bit_offset);
+
+                    const dst_idx = target_offsets[partition_id];
+                    target_ptr[dst_idx] = value.*;
+                    target_offsets[partition_id] = dst_idx +% 1;
+                }
+            }
+            std.mem.swap([]Value, &source, &target);
+        }
+    }
+
     if (values.ptr != source.ptr) {
         stdx.copy_disjoint(.exact, Value, values, values_scratch);
     }
