@@ -2030,12 +2030,39 @@ pub fn CompactionType(comptime Tree: type, comptime Storage: type) type {
             assert(values_target.len > 0);
             assert(values_target.len <= Table.data.value_count_max);
 
+            if (values_iterator.single_stream_slice(budget_iterator)) |values_source| {
+                const copied = values_copy(values_target, values_source);
+                values_iterator.single_stream_advance(copied);
+                return copied;
+            }
+
+            if (values_iterator.direction == .ascending and
+                values_iterator.end_key == null and
+                values_iterator.tournament_tree != null)
+            {
+                const tree_height = values_iterator.tournament_tree.?.height;
+                switch (tree_height) {
+                    inline 0...ImmutableTableIterator.TournamentTree.height_max => |height| {
+                        var index_target: u32 = 0;
+                        while (index_target < budget_iterator and
+                            index_target < values_target.len) : (index_target += 1)
+                        {
+                            const value_in = values_iterator.pop_ptr_ascending_tree(height) orelse
+                                break;
+                            values_target[index_target] = value_in.*;
+                        }
+                        return index_target;
+                    },
+                    else => unreachable,
+                }
+            }
+
             var index_target: u32 = 0;
             while (index_target < budget_iterator and
                 index_target < values_target.len) : (index_target += 1)
             {
-                const value_in = values_iterator.pop() orelse break;
-                values_target[index_target] = value_in;
+                const value_in = values_iterator.pop_ptr() orelse break;
+                values_target[index_target] = value_in.*;
             }
 
             return index_target;
@@ -2078,20 +2105,49 @@ pub fn CompactionType(comptime Tree: type, comptime Storage: type) type {
             assert(values_target.len > 0);
             assert(values_target.len <= Table.data.value_count_max);
 
+            if (values_iterator.single_stream_slice(budget_iterator)) |values_source| {
+                const copy_result = values_copy_drop_tombstones(values_target, values_source);
+                values_iterator.single_stream_advance(copy_result.consumed);
+                return copy_result;
+            }
+
             const remaining_before_iterator = values_iterator.count_remaining();
             const dropped_before_iterator = values_iterator.count_dropped();
 
             var index_source: usize = 0;
             var index_target: usize = 0;
-            while (index_source < budget_iterator and index_target < values_target.len) {
-                const value_in = values_iterator.pop() orelse break;
-                index_source += 1;
-                if (tombstone(&value_in)) {
-                    assert(Table.usage != .secondary_index);
-                    continue;
+            if (values_iterator.direction == .ascending and
+                values_iterator.end_key == null and
+                values_iterator.tournament_tree != null)
+            {
+                const tree_height = values_iterator.tournament_tree.?.height;
+                switch (tree_height) {
+                    inline 0...ImmutableTableIterator.TournamentTree.height_max => |height| {
+                        while (index_source < budget_iterator and index_target < values_target.len) {
+                            const value_in = values_iterator.pop_ptr_ascending_tree(height) orelse
+                                break;
+                            index_source += 1;
+                            if (tombstone(value_in)) {
+                                assert(Table.usage != .secondary_index);
+                                continue;
+                            }
+                            values_target[index_target] = value_in.*;
+                            index_target += 1;
+                        }
+                    },
+                    else => unreachable,
                 }
-                values_target[index_target] = value_in;
-                index_target += 1;
+            } else {
+                while (index_source < budget_iterator and index_target < values_target.len) {
+                    const value_in = values_iterator.pop_ptr() orelse break;
+                    index_source += 1;
+                    if (tombstone(value_in)) {
+                        assert(Table.usage != .secondary_index);
+                        continue;
+                    }
+                    values_target[index_target] = value_in.*;
+                    index_target += 1;
+                }
             }
 
             const consumed_iterator = remaining_before_iterator - values_iterator.count_remaining();
@@ -2163,46 +2219,136 @@ pub fn CompactionType(comptime Tree: type, comptime Storage: type) type {
             assert(values_source_b.len > 0 and values_source_b.len <= Table.data.value_count_max);
             assert(values_target.len > 0 and values_target.len <= Table.data.value_count_max);
 
+            if (iterator_source_a.single_stream_slice(budget_iterator)) |values_source_a| {
+                const merge_result = values_merge(
+                    values_target,
+                    values_source_a,
+                    values_source_b,
+                    drop_tombstones,
+                );
+                iterator_source_a.single_stream_advance(merge_result.consumed_a);
+                return merge_result;
+            }
+
             const remaining_before_iterator = iterator_source_a.count_remaining();
             const dropped_before_iterator = iterator_source_a.count_dropped();
             var index_source_a: usize = 0;
             var index_source_b: usize = 0;
             var index_target: usize = 0;
 
-            while (index_source_a < budget_iterator and index_source_b < values_source_b.len and
-                index_target < values_target.len)
+            if (iterator_source_a.direction == .ascending and
+                iterator_source_a.end_key == null and
+                iterator_source_a.tournament_tree != null)
             {
-                const key_a = iterator_source_a.peek() orelse break;
-                const value_b = &values_source_b[index_source_b];
-                switch (std.math.order(key_a, key_from_value(value_b))) {
-                    .lt => { // Pick value from level a.
-                        index_source_a += 1;
-                        const value_a = iterator_source_a.pop() orelse break;
-                        if (drop_tombstones and tombstone(&value_a)) {
-                            assert(Table.usage != .secondary_index);
-                            continue;
+                const to_compare_key = ImmutableTableIterator.to_tree_key;
+
+                const tree_height = iterator_source_a.tournament_tree.?.height;
+                switch (tree_height) {
+                    inline 0...ImmutableTableIterator.TournamentTree.height_max => |height| {
+                        if (budget_iterator > 0) {
+                            if (iterator_source_a.peek_entry_ascending_tree(height)) |initial_a| {
+                                var value_a = initial_a.value;
+                                var key_a = initial_a.key;
+                                var value_b = &values_source_b[0];
+                                var key_b = to_compare_key(key_from_value(value_b));
+                                while (true) {
+                                    if (key_a < key_b) { // Pick value from level a.
+                                        if (drop_tombstones and tombstone(value_a)) {
+                                            assert(Table.usage != .secondary_index);
+                                        } else {
+                                            values_target[index_target] = value_a.*;
+                                            index_target += 1;
+                                        }
+                                        index_source_a += 1;
+                                        if (index_source_a == budget_iterator or
+                                            index_target == values_target.len)
+                                        {
+                                            iterator_source_a.consume_ready();
+                                            break;
+                                        }
+                                        const next_a = iterator_source_a
+                                            .consume_ready_and_peek_ascending_tree(height) orelse
+                                            break;
+                                        value_a = next_a.value;
+                                        key_a = next_a.key;
+                                    } else if (key_a > key_b) { // Pick value from level b.
+                                        values_target[index_target] = value_b.*;
+                                        index_target += 1;
+                                        index_source_b += 1;
+                                        if (index_source_b == values_source_b.len or
+                                            index_target == values_target.len) break;
+                                        value_b = &values_source_b[index_source_b];
+                                        key_b = to_compare_key(key_from_value(value_b));
+                                    } else { // Values have equal keys -- collapse them!
+                                        if (comptime Table.usage == .secondary_index) {
+                                            // Secondary index optimization: cancel matching
+                                            // put/remove pairs.
+                                            assert(tombstone(value_a) != tombstone(value_b));
+                                        } else {
+                                            if (!(drop_tombstones and tombstone(value_a))) {
+                                                values_target[index_target] = value_a.*;
+                                                index_target += 1;
+                                            }
+                                        }
+                                        index_source_a += 1;
+                                        index_source_b += 1;
+                                        if (index_source_a == budget_iterator or
+                                            index_source_b == values_source_b.len or
+                                            index_target == values_target.len)
+                                        {
+                                            iterator_source_a.consume_ready();
+                                            break;
+                                        }
+                                        const next_a = iterator_source_a
+                                            .consume_ready_and_peek_ascending_tree(height) orelse
+                                            break;
+                                        value_a = next_a.value;
+                                        key_a = next_a.key;
+                                        value_b = &values_source_b[index_source_b];
+                                        key_b = to_compare_key(key_from_value(value_b));
+                                    }
+                                }
+                            }
                         }
-                        values_target[index_target] = value_a;
-                        index_target += 1;
                     },
-                    .gt => { // Pick value from level b.
-                        index_source_b += 1;
-                        values_target[index_target] = value_b.*;
-                        index_target += 1;
-                    },
-                    .eq => { // Values have equal keys -- collapse them!
-                        index_source_a += 1;
-                        index_source_b += 1;
-                        const value_a = iterator_source_a.pop() orelse break;
-                        if (comptime Table.usage == .secondary_index) {
-                            // Secondary index optimization: cancel matching put/remove pairs.
-                            assert(tombstone(&value_a) != tombstone(value_b));
-                        } else {
-                            if (drop_tombstones and tombstone(&value_a)) continue;
-                            values_target[index_target] = value_a;
+                    else => unreachable,
+                }
+            } else {
+                while (index_source_a < budget_iterator and index_source_b < values_source_b.len and
+                    index_target < values_target.len)
+                {
+                    const key_a = iterator_source_a.peek() orelse break;
+                    const value_b = &values_source_b[index_source_b];
+                    switch (std.math.order(key_a, key_from_value(value_b))) {
+                        .lt => { // Pick value from level a.
+                            index_source_a += 1;
+                            const value_a = iterator_source_a.pop_ptr() orelse break;
+                            if (drop_tombstones and tombstone(value_a)) {
+                                assert(Table.usage != .secondary_index);
+                                continue;
+                            }
+                            values_target[index_target] = value_a.*;
                             index_target += 1;
-                        }
-                    },
+                        },
+                        .gt => { // Pick value from level b.
+                            index_source_b += 1;
+                            values_target[index_target] = value_b.*;
+                            index_target += 1;
+                        },
+                        .eq => { // Values have equal keys -- collapse them!
+                            index_source_a += 1;
+                            index_source_b += 1;
+                            const value_a = iterator_source_a.pop_ptr() orelse break;
+                            if (comptime Table.usage == .secondary_index) {
+                                // Secondary index optimization: cancel matching put/remove pairs.
+                                assert(tombstone(value_a) != tombstone(value_b));
+                            } else {
+                                if (drop_tombstones and tombstone(value_a)) continue;
+                                values_target[index_target] = value_a.*;
+                                index_target += 1;
+                            }
+                        },
+                    }
                 }
             }
             const remaining_after_iterator = iterator_source_a.count_remaining();
@@ -2242,39 +2388,51 @@ pub fn CompactionType(comptime Tree: type, comptime Storage: type) type {
             var index_source_b: usize = 0;
             var index_target: usize = 0;
 
-            while (index_source_a < values_source_a.len and
-                index_source_b < values_source_b.len and
-                index_target < values_target.len)
-            {
-                const value_a = &values_source_a[index_source_a];
-                const value_b = &values_source_b[index_source_b];
-                switch (std.math.order(key_from_value(value_a), key_from_value(value_b))) {
+            var value_a = &values_source_a[0];
+            var value_b = &values_source_b[0];
+            var key_a = key_from_value(value_a);
+            var key_b = key_from_value(value_b);
+
+            while (index_target < values_target.len) {
+                switch (std.math.order(key_a, key_b)) {
                     .lt => { // Pick value from level a.
-                        index_source_a += 1;
                         if (drop_tombstones and tombstone(value_a)) {
                             assert(Table.usage != .secondary_index);
-                            continue;
+                        } else {
+                            values_target[index_target] = value_a.*;
+                            index_target += 1;
                         }
-                        values_target[index_target] = value_a.*;
-                        index_target += 1;
+                        index_source_a += 1;
+                        if (index_source_a == values_source_a.len) break;
+                        value_a = &values_source_a[index_source_a];
+                        key_a = key_from_value(value_a);
                     },
                     .gt => { // Pick value from level b.
-                        index_source_b += 1;
                         values_target[index_target] = value_b.*;
                         index_target += 1;
+                        index_source_b += 1;
+                        if (index_source_b == values_source_b.len) break;
+                        value_b = &values_source_b[index_source_b];
+                        key_b = key_from_value(value_b);
                     },
                     .eq => { // Values have equal keys -- collapse them!
-                        index_source_a += 1;
-                        index_source_b += 1;
-
                         if (comptime Table.usage == .secondary_index) {
                             // Secondary index optimization: cancel matching put/remove pairs.
                             assert(tombstone(value_a) != tombstone(value_b));
                         } else {
-                            if (drop_tombstones and tombstone(value_a)) continue;
-                            values_target[index_target] = value_a.*;
-                            index_target += 1;
+                            if (!(drop_tombstones and tombstone(value_a))) {
+                                values_target[index_target] = value_a.*;
+                                index_target += 1;
+                            }
                         }
+                        index_source_a += 1;
+                        index_source_b += 1;
+                        if (index_source_a == values_source_a.len or
+                            index_source_b == values_source_b.len) break;
+                        value_a = &values_source_a[index_source_a];
+                        value_b = &values_source_b[index_source_b];
+                        key_a = key_from_value(value_a);
+                        key_b = key_from_value(value_b);
                     },
                 }
             }

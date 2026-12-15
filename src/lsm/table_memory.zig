@@ -32,6 +32,7 @@ const assert = std.debug.assert;
 
 const constants = @import("../constants.zig");
 const binary_search = @import("binary_search.zig");
+const composite_key = @import("composite_key.zig");
 const stdx = @import("stdx");
 const maybe = stdx.maybe;
 
@@ -209,16 +210,26 @@ pub fn TableMemoryType(comptime Table: type) type {
         };
 
         pub const ImmutableTableIterator = struct {
-            const TournamentTree = TournamentTreeType(Key, sorted_runs_max);
+            // `CompositeKeyType(u128)` packs 192 significant bits into `u256` with 64 zero
+            // padding bits. Storing `u192` in the internal tournament tree cuts key comparisons
+            // and branchless selects by 25% while keeping `sentinel_key = maxInt(u192)` strictly
+            // greater than all valid keys (whose bit 63 tombstone flag is cleared).
+            pub const TreeKey = if (Key == u256 and composite_key.is_composite_key(Value))
+                u192
+            else
+                Key;
+            pub const TournamentTree = TournamentTreeType(TreeKey, sorted_runs_max);
 
             address: *const ImmutableTableIterator,
             direction: Direction,
-            ready: ?Value,
+            ready: ?*const Value,
+            ready_key: TreeKey,
 
             tournament_tree: ?TournamentTree,
             streams: [sorted_runs_max][]const Value,
             streams_count: u32,
-            candidate: ?Value,
+            candidate: ?*const Value,
+            candidate_key: TreeKey,
             end_key: ?Key,
             end_reached: bool,
 
@@ -227,6 +238,14 @@ pub fn TableMemoryType(comptime Table: type) type {
                 dropped: u32 = 0, // Tombstones.
                 out: u32 = 0,
             },
+
+            pub inline fn to_tree_key(key: Key) TreeKey {
+                if (comptime TreeKey != Key) {
+                    assert(key <= std.math.maxInt(TreeKey));
+                    return @truncate(key);
+                }
+                return key;
+            }
 
             pub fn init(
                 iterator: *ImmutableTableIterator,
@@ -248,9 +267,11 @@ pub fn TableMemoryType(comptime Table: type) type {
                     .address = iterator,
                     .direction = direction,
                     .candidate = null,
+                    .candidate_key = undefined,
                     .ready = null,
+                    .ready_key = undefined,
                     .end_key = end_key,
-                    .end_reached = false,
+                    .end_reached = input_count == 0,
                     .counters = .{
                         .input = @intCast(input_count),
                     },
@@ -263,7 +284,9 @@ pub fn TableMemoryType(comptime Table: type) type {
                     merge_context.streams[0..merge_context.streams_count],
                 );
 
-                iterator.load_tree();
+                if (iterator.streams_count > 1) {
+                    iterator.load_tree();
+                }
             }
 
             pub fn count_max(iterator: *const ImmutableTableIterator) u32 {
@@ -286,26 +309,123 @@ pub fn TableMemoryType(comptime Table: type) type {
                 assert(@intFromPtr(iterator.address) == @intFromPtr(iterator));
             }
 
+            pub inline fn single_stream_slice(
+                iterator: *const ImmutableTableIterator,
+                budget: u32,
+            ) ?[]const Value {
+                iterator.assert_not_moved();
+                if (iterator.streams_count == 1 and
+                    iterator.direction == .ascending and
+                    iterator.end_key == null and
+                    iterator.ready == null and
+                    iterator.candidate == null and
+                    !iterator.end_reached)
+                {
+                    const stream = iterator.streams[0];
+                    if (stream.len == 0 or budget == 0) return null;
+                    return stream[0..@min(stream.len, budget)];
+                }
+                return null;
+            }
+
+            pub inline fn single_stream_advance(
+                iterator: *ImmutableTableIterator,
+                consumed: u32,
+            ) void {
+                assert(iterator.streams_count == 1);
+                assert(iterator.direction == .ascending);
+                assert(iterator.end_key == null);
+                assert(iterator.ready == null and iterator.candidate == null);
+                assert(consumed <= iterator.streams[0].len);
+
+                iterator.streams[0] = iterator.streams[0][consumed..];
+                iterator.counters.out += consumed;
+                if (iterator.streams[0].len == 0) {
+                    iterator.end_reached = true;
+                }
+            }
+
             pub inline fn peek(iterator: *ImmutableTableIterator) ?Key {
                 // Early exit to avoid invoking the more expensive `ensure_next`.
-                if (iterator.ready) |value| return key_from_value(&value);
+                if (iterator.ready != null) return @as(Key, iterator.ready_key);
                 iterator.ensure_next();
-                const value = iterator.ready orelse return null;
-                return key_from_value(&value);
+                if (iterator.ready == null) return null;
+                return @as(Key, iterator.ready_key);
+            }
+
+            pub inline fn pop_ptr(iterator: *ImmutableTableIterator) ?*const Value {
+                // Early exit to avoid invoking the more expensive `ensure_next`.
+                if (iterator.ready) |value_ptr| {
+                    iterator.counters.out += 1;
+                    iterator.ready = null;
+                    return value_ptr;
+                }
+                iterator.ensure_next();
+                const value_ptr = iterator.ready orelse return null;
+                iterator.counters.out += 1;
+                iterator.ready = null;
+                return value_ptr;
             }
 
             pub inline fn pop(iterator: *ImmutableTableIterator) ?Value {
-                // Early exit to avoid invoking the more expensive `ensure_next`.
-                if (iterator.ready) |value| {
-                    iterator.counters.out += 1;
-                    iterator.ready = null;
-                    return value;
+                const value_ptr = iterator.pop_ptr() orelse return null;
+                return value_ptr.*;
+            }
+
+            pub inline fn peek_entry_ascending_tree(
+                iterator: *ImmutableTableIterator,
+                comptime height: u32,
+            ) ?struct { value: *const Value, key: TreeKey } {
+                if (iterator.ready) |value_ptr| {
+                    return .{ .value = value_ptr, .key = iterator.ready_key };
                 }
-                iterator.ensure_next();
-                const value = iterator.ready orelse return null;
+                iterator.ensure_next_tree(.ascending, false, height);
+                const value_ptr = iterator.ready orelse return null;
+                return .{ .value = value_ptr, .key = iterator.ready_key };
+            }
+
+            pub inline fn consume_ready(iterator: *ImmutableTableIterator) void {
+                assert(iterator.ready != null);
                 iterator.counters.out += 1;
                 iterator.ready = null;
-                return value;
+            }
+
+            pub inline fn consume_ready_and_peek_ascending_tree(
+                iterator: *ImmutableTableIterator,
+                comptime height: u32,
+            ) ?struct { value: *const Value, key: TreeKey } {
+                assert(iterator.ready != null);
+                iterator.counters.out += 1;
+                iterator.ready = null;
+                iterator.ensure_next_tree(.ascending, false, height);
+                const value_ptr = iterator.ready orelse return null;
+                return .{ .value = value_ptr, .key = iterator.ready_key };
+            }
+
+            pub inline fn peek_ascending_tree(
+                iterator: *ImmutableTableIterator,
+                comptime height: u32,
+            ) ?Key {
+                if (iterator.ready != null) return @as(Key, iterator.ready_key);
+                iterator.ensure_next_tree(.ascending, false, height);
+                if (iterator.ready == null) return null;
+                return @as(Key, iterator.ready_key);
+            }
+
+            pub inline fn pop_ptr_ascending_tree(
+                iterator: *ImmutableTableIterator,
+                comptime height: u32,
+            ) ?*const Value {
+                if (iterator.ready) |value_ptr| {
+                    iterator.counters.out += 1;
+                    iterator.ready = null;
+                    return value_ptr;
+                }
+                iterator.ensure_next_tree(.ascending, false, height);
+                const value_ptr = iterator.ready orelse return null;
+                iterator.counters.out += 1;
+                iterator.ready = null;
+                return value_ptr;
             }
 
             pub fn probe(iterator: *ImmutableTableIterator, probe_key: Key) void {
@@ -316,7 +436,7 @@ pub fn TableMemoryType(comptime Table: type) type {
                         .ascending => if (key_peek >= probe_key) break,
                         .descending => if (key_peek <= probe_key) break,
                     }
-                    assert(iterator.pop() != null);
+                    assert(iterator.pop_ptr() != null);
                 } else assert(iterator.count_remaining() == 0);
             }
 
@@ -330,7 +450,7 @@ pub fn TableMemoryType(comptime Table: type) type {
                     if (stream.len == 0) continue;
                     const value: *const Value = iterator.direction.slice_peek(stream);
                     contestants[id_usize] = .{
-                        .key = key_from_value(value),
+                        .key = to_tree_key(key_from_value(value)),
                         .id = @intCast(id_usize),
                     };
                 }
@@ -342,40 +462,62 @@ pub fn TableMemoryType(comptime Table: type) type {
                 );
             }
 
-            fn pop_from_tree(iterator: *ImmutableTableIterator) ?Value {
-                if (iterator.tournament_tree == null) iterator.load_tree();
+            inline fn pop_from_tree_comptime(
+                iterator: *ImmutableTableIterator,
+                comptime direction: Direction,
+                comptime height: u32,
+            ) ?struct { value: *const Value, key: TreeKey } {
                 const tree = &iterator.tournament_tree.?;
-
                 if (tree.contestants_left == 0) return null;
 
-                // Pop the current winner's value directly from its stream.
+                // Pop the current winner's pointer and already-extracted key directly.
                 const win_id = tree.win_id;
-                const value, iterator.streams[win_id] =
-                    iterator.direction.slice_pop(iterator.streams[win_id]);
+                const win_key = tree.win_key;
+                const stream = iterator.streams[win_id];
+                assert(stream.len > 0);
+                const value_ptr: *const Value = switch (direction) {
+                    .ascending => &stream[0],
+                    .descending => &stream[stream.len - 1],
+                };
+                const rest = switch (direction) {
+                    .ascending => stream[1..],
+                    .descending => stream[0 .. stream.len - 1],
+                };
+                iterator.streams[win_id] = rest;
 
                 // Feed the stream's next key back into the tree (or null if exhausted).
-                const next_key: ?Key = if (iterator.streams[win_id].len > 0)
-                    key_from_value(iterator.direction.slice_peek(iterator.streams[win_id]))
-                else
-                    null;
-                tree.pop_winner(next_key);
+                const next_key: ?TreeKey = if (rest.len > 0) blk: {
+                    const prefetch_elems = comptime @max(1, 128 / @sizeOf(Value));
+                    if (rest.len > prefetch_elems) {
+                        const prefetch_ptr: *const Value = switch (direction) {
+                            .ascending => &rest[prefetch_elems],
+                            .descending => &rest[rest.len - 1 - prefetch_elems],
+                        };
+                        @prefetch(prefetch_ptr, .{ .rw = .read, .locality = 1, .cache = .data });
+                    }
+                    break :blk to_tree_key(key_from_value(switch (direction) {
+                        .ascending => &rest[0],
+                        .descending => &rest[rest.len - 1],
+                    }));
+                } else null;
+                tree.pop_winner_comptime(next_key, direction, height);
 
-                return value;
+                return .{ .value = value_ptr, .key = win_key };
             }
 
-            fn ensure_next(iterator: *ImmutableTableIterator) void {
-                iterator.assert_not_moved();
-                if (iterator.ready != null) return;
+            inline fn ensure_next_tree(
+                iterator: *ImmutableTableIterator,
+                comptime direction: Direction,
+                comptime check_end_key: bool,
+                comptime height: u32,
+            ) void {
                 if (iterator.end_reached) return;
 
-                // A bounded-loop implementation similar to `probe` would
-                // be preferable, but it currently performs worse, so we keep this version.
                 while (true) {
-                    const maybe_value = iterator.pop_from_tree();
-
-                    if (maybe_value == null) {
-                        if (iterator.candidate) |candidate| {
-                            iterator.ready = candidate;
+                    const popped = iterator.pop_from_tree_comptime(direction, height) orelse {
+                        if (iterator.candidate) |candidate_ptr| {
+                            iterator.ready = candidate_ptr;
+                            iterator.ready_key = iterator.candidate_key;
                             iterator.candidate = null;
                         } else {
                             const consumed = iterator.counters.out + iterator.counters.dropped;
@@ -384,39 +526,98 @@ pub fn TableMemoryType(comptime Table: type) type {
 
                         iterator.end_reached = true;
                         return;
-                    }
+                    };
 
-                    const value_next = maybe_value.?;
-                    const value_key = key_from_value(&value_next);
+                    const value_next = popped.value;
+                    const value_key = popped.key;
 
-                    if (iterator.candidate) |candidate| {
-                        const candidate_key = key_from_value(&candidate);
-
-                        if (value_key == candidate_key) {
-                            iterator.candidate = dedup_values(candidate, value_next);
+                    if (iterator.candidate) |candidate_ptr| {
+                        if (value_key == iterator.candidate_key) {
+                            iterator.candidate = dedup_values_ptr(candidate_ptr, value_next);
                             iterator.counters.dropped += if (iterator.candidate == null) 2 else 1;
                             continue;
                         }
 
-                        iterator.ready = candidate;
+                        iterator.ready = candidate_ptr;
+                        iterator.ready_key = iterator.candidate_key;
 
-                        if (!iterator.within_range(value_key)) {
+                        if (check_end_key and
+                            !iterator.within_range_comptime(direction, @as(Key, value_key)))
+                        {
                             iterator.candidate = null;
                             iterator.end_reached = true;
                             return;
                         }
 
                         iterator.candidate = value_next;
+                        iterator.candidate_key = value_key;
                         return;
                     } else {
-                        if (!iterator.within_range(value_key)) {
+                        if (check_end_key and
+                            !iterator.within_range_comptime(direction, @as(Key, value_key)))
+                        {
                             iterator.end_reached = true;
                             return;
                         }
 
                         iterator.candidate = value_next;
+                        iterator.candidate_key = value_key;
                     }
                 }
+            }
+
+            fn ensure_next(iterator: *ImmutableTableIterator) void {
+                iterator.assert_not_moved();
+                if (iterator.ready != null) return;
+                if (iterator.end_reached) return;
+
+                if (iterator.streams_count == 1) {
+                    const stream = iterator.streams[0];
+                    if (stream.len == 0) {
+                        const consumed = iterator.counters.out + iterator.counters.dropped;
+                        assert(iterator.counters.input == consumed);
+                        iterator.end_reached = true;
+                        return;
+                    }
+                    const value_ptr: *const Value = iterator.direction.slice_peek(stream);
+                    const value_key = key_from_value(value_ptr);
+                    if (!iterator.within_range(value_key)) {
+                        iterator.end_reached = true;
+                        return;
+                    }
+                    iterator.streams[0] = switch (iterator.direction) {
+                        .ascending => stream[1..],
+                        .descending => stream[0 .. stream.len - 1],
+                    };
+                    iterator.ready = value_ptr;
+                    iterator.ready_key = to_tree_key(value_key);
+                    return;
+                }
+
+                if (iterator.tournament_tree == null) iterator.load_tree();
+                const tree_height = iterator.tournament_tree.?.height;
+                switch (iterator.direction) {
+                    inline else => |direction| {
+                        switch (tree_height) {
+                            inline 0...TournamentTree.height_max => |height| {
+                                iterator.ensure_next_tree(direction, true, height);
+                            },
+                            else => unreachable,
+                        }
+                    },
+                }
+            }
+
+            inline fn within_range_comptime(
+                iterator: *const ImmutableTableIterator,
+                comptime direction: Direction,
+                key: Key,
+            ) bool {
+                const key_end = iterator.end_key orelse return true;
+                return switch (direction) {
+                    .ascending => key <= key_end,
+                    .descending => key >= key_end,
+                };
             }
 
             inline fn within_range(iterator: *const ImmutableTableIterator, key: Key) bool {
@@ -428,6 +629,17 @@ pub fn TableMemoryType(comptime Table: type) type {
                 };
             }
         };
+
+        inline fn dedup_values_ptr(candidate: *const Value, value: *const Value) ?*const Value {
+            if (constants.verify) assert(key_from_value(candidate) == key_from_value(value));
+
+            if (Table.usage == .secondary_index) {
+                assert(Table.tombstone(candidate) != Table.tombstone(value));
+                return null;
+            }
+
+            return value;
+        }
 
         inline fn dedup_values(candidate: Value, value: Value) ?Value {
             if (constants.verify) assert(key_from_value(&candidate) == key_from_value(&value));
@@ -863,14 +1075,32 @@ pub fn TableMemoryType(comptime Table: type) type {
             assert(values.len == values_scratch.len);
             assert(index <= values.len);
 
-            stdx.radix_sort(Key, Value, key_from_value, values[index..], values_scratch[index..]);
+            const suffix = values[index..];
+            if (suffix.len <= 1) return @intCast(values.len);
 
-            // Deduplicate values in streaming fashion.
-            var dedup_sink = DedupSink.init(values[index..]);
-            for (values[index..]) |value| {
+            stdx.radix_sort(Key, Value, key_from_value, suffix, values_scratch[index..]);
+
+            // Fast path: scan until the first duplicate key. If all keys are strictly ascending
+            // (the common case), skip copying through `DedupSink` completely.
+            var first_dup: usize = 1;
+            var prev_key = key_from_value(&suffix[0]);
+            while (first_dup < suffix.len) : (first_dup += 1) {
+                const key = key_from_value(&suffix[first_dup]);
+                assert(prev_key <= key);
+                if (key == prev_key) break;
+                prev_key = key;
+            }
+            if (first_dup == suffix.len) {
+                return @intCast(values.len);
+            }
+
+            // Deduplicate from the first duplicate pair onwards in streaming fashion.
+            const start = first_dup - 1;
+            var dedup_sink = DedupSink.init(suffix[start..]);
+            for (suffix[start..]) |value| {
                 dedup_sink.push(value);
             }
-            const target_count = index + dedup_sink.finish();
+            const target_count = index + @as(u32, @intCast(start)) + dedup_sink.finish();
 
             return target_count;
         }
