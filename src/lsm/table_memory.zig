@@ -574,6 +574,11 @@ pub fn TableMemoryType(comptime Table: type) type {
         // Appends a `value`. If it is strictly greater than the previous key,
         // expand the last run by 1; otherwise the suffix will be sorted later.
         pub inline fn put(table: *TableMemory, value: *const Value) void {
+            _ = table.put_slot(value);
+        }
+
+        // Appends `value` and returns a mutable pointer to the written slot in `table.values`.
+        pub inline fn put_slot(table: *TableMemory, value: *const Value) *Value {
             assert(table.mutability == .mutable);
             assert(table.count() < table.values.len);
 
@@ -588,8 +593,10 @@ pub fn TableMemoryType(comptime Table: type) type {
                     @intFromBool(expand);
             }
 
-            table.values[table.count()] = value.*;
+            const slot = &table.values[table.count()];
+            slot.* = value.*;
             table.value_context.count += 1;
+            return slot;
         }
 
         /// May return a tombstone.

@@ -836,8 +836,20 @@ pub fn GrooveType(
             };
         }
 
-        /// Gets the object from the object cache.
-        pub fn get(groove: *const Groove, key: PrimaryKey) ObjectCacheResult {
+        const ObjectCachePtrResult = if (groove_options.primary_key_orphaned)
+            union(enum) {
+                found_object: *Object,
+                found_orphaned,
+                not_found,
+            }
+        else
+            union(enum) {
+                found_object: *Object,
+                not_found,
+            };
+
+        /// Gets a pointer to the object from the object cache without copying the object.
+        pub inline fn get_ptr(groove: *const Groove, key: PrimaryKey) ObjectCachePtrResult {
             switch (groove.objects_cache.get_or_tombstone(key)) {
                 .found => |object| {
                     // Orphaned primary key.
@@ -875,7 +887,7 @@ pub fn GrooveType(
                         );
                     }
 
-                    return .{ .found_object = object.* };
+                    return .{ .found_object = object };
                 },
                 .tombstone => {
                     if (constants.verify) {
@@ -902,6 +914,22 @@ pub fn GrooveType(
 
                     return .not_found;
                 },
+            }
+        }
+
+        /// Gets the object from the object cache.
+        pub fn get(groove: *const Groove, key: PrimaryKey) ObjectCacheResult {
+            if (comptime groove_options.primary_key_orphaned) {
+                return switch (groove.get_ptr(key)) {
+                    .found_object => |object| .{ .found_object = object.* },
+                    .found_orphaned => .found_orphaned,
+                    .not_found => .not_found,
+                };
+            } else {
+                return switch (groove.get_ptr(key)) {
+                    .found_object => |object| .{ .found_object = object.* },
+                    .not_found => .not_found,
+                };
             }
         }
 
@@ -1762,6 +1790,58 @@ pub fn GrooveType(
             }
         }
 
+        /// Update the value using a pointer to the existing cached object (obtained via `get_ptr`),
+        /// avoiding a redundant cache lookup and old-value equality check.
+        pub fn update_cached(
+            groove: *Groove,
+            old_from_cache: *Object,
+            new: *const Object,
+        ) void {
+            comptime assert(ObjectsCache != void);
+            assert(new != old_from_cache);
+            assert(old_from_cache.timestamp == new.timestamp);
+            assert(TimestampRange.valid(new.timestamp));
+
+            {
+                const tombstone = ObjectTreeHelper.tombstone;
+                const key_from_value = ObjectTreeHelper.key_from_value;
+                assert(!stdx.equal_bytes(Object, old_from_cache, new));
+                assert(key_from_value(old_from_cache) == key_from_value(new));
+                assert(!tombstone(old_from_cache) and !tombstone(new));
+            }
+
+            inline for (std.meta.fields(IndexTrees)) |field| {
+                const IndexHelper = IndexHelperType(field.name);
+                const old_index = IndexHelper.index_from_object(old_from_cache);
+                const new_index = IndexHelper.index_from_object(new);
+
+                if (IndexHelper.is_unique_key) {
+                    assert(old_index == new_index);
+                    continue;
+                }
+                comptime assert(!IndexHelper.is_unique_key);
+                comptime maybe(IndexHelper.is_derived);
+
+                if (old_index != new_index) {
+                    if (old_index) |value| {
+                        @field(groove.indexes, field.name).remove(&.{
+                            .timestamp = old_from_cache.timestamp,
+                            .field = value,
+                        });
+                    }
+                    if (new_index) |value| {
+                        @field(groove.indexes, field.name).put(&.{
+                            .timestamp = new.timestamp,
+                            .field = value,
+                        });
+                    }
+                }
+            }
+
+            groove.objects_cache.update_existing(old_from_cache, new);
+            groove.objects.put(new);
+        }
+
         /// Update the value. Requires the old object to be provided.
         /// Update the object and index trees by diff'ing the old and new values.
         pub fn update(
@@ -1771,11 +1851,13 @@ pub fn GrooveType(
             const old = values.old;
             const new = values.new;
 
-            if (ObjectsCache != void) {
-                const primary_key = @field(old, groove_options.primary_key);
-                const old_from_cache = groove.objects_cache.get(primary_key).?;
-                assert(stdx.equal_bytes(Object, old_from_cache, old));
-            }
+            const old_from_cache: if (ObjectsCache != void) *Object else void =
+                if (ObjectsCache != void) blk: {
+                    const primary_key = @field(old, groove_options.primary_key);
+                    const ptr = groove.objects_cache.get(primary_key).?;
+                    assert(stdx.equal_bytes(Object, ptr, old));
+                    break :blk ptr;
+                } else {};
 
             // Sanity check to ensure the caller didn't accidentally pass in an alias.
             assert(new != old);
@@ -1834,7 +1916,7 @@ pub fn GrooveType(
             // unless old comes from the stash) and no secondary indexes will be updated!
 
             if (ObjectsCache != void) {
-                groove.objects_cache.upsert(new);
+                groove.objects_cache.update_existing(old_from_cache, new);
             }
             groove.objects.put(new);
         }

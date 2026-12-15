@@ -3711,8 +3711,8 @@ pub fn StateMachineType(comptime Storage: type) type {
             if (t.id == 0) return .id_must_not_be_zero;
             if (t.id == math.maxInt(u128)) return .id_must_not_be_int_max;
 
-            switch (self.forest.grooves.transfers.get(t.id)) {
-                .found_object => |e| return self.create_transfer_exists(t, &e),
+            switch (self.forest.grooves.transfers.get_ptr(t.id)) {
+                .found_object => |e| return self.create_transfer_exists(t, e),
                 .found_orphaned => return .id_already_failed,
                 .not_found => {},
             }
@@ -3751,7 +3751,7 @@ pub fn StateMachineType(comptime Storage: type) type {
             // 2. standing for debit record and credit record, or
             // 3. relating to debtor and creditor.
             // We use them to distinguish between `cr` (credit account), and `c` (commit).
-            const dr_account = self.get_account(t.debit_account_id) orelse {
+            const dr_account = self.get_account_ptr(t.debit_account_id) orelse {
                 // Ensure that this key was enqueued for prefetching.
                 if (constants.verify) assert(
                     self.forest.grooves.accounts.prefetch_keys.get(.{
@@ -3760,7 +3760,7 @@ pub fn StateMachineType(comptime Storage: type) type {
                 );
                 return .debit_account_not_found;
             };
-            const cr_account = self.get_account(t.credit_account_id) orelse {
+            const cr_account = self.get_account_ptr(t.credit_account_id) orelse {
                 // Ensure that this key was enqueued for prefetching.
                 if (constants.verify) assert(
                     self.forest.grooves.accounts.prefetch_keys.get(.{
@@ -3911,55 +3911,86 @@ pub fn StateMachineType(comptime Storage: type) type {
                 .timestamp = timestamp_actual,
             });
 
-            var dr_account_new = dr_account;
-            var cr_account_new = cr_account;
-            if (t.flags.pending) {
-                dr_account_new.debits_pending += amount_actual;
-                cr_account_new.credits_pending += amount_actual;
+            // Closing accounts:
+            assert(!dr_account.flags.closed);
+            assert(!cr_account.flags.closed);
 
+            if (t.flags.pending) {
                 self.forest.grooves.transfers_pending.insert(&.{
                     .timestamp = timestamp_actual,
                     .status = .pending,
                 });
+            }
+
+            // Fast path when neither account is closing: balance fields are ignored by all
+            // secondary indexes, so we can copy each clean cached account into `table_mutable`
+            // *before* applying the scalar balance additions (avoiding stack copies and partial
+            // store-to-load forwarding stalls between scalar u128 stores and 32-byte SIMD copies).
+            if (!t.flags.closing_debit and !t.flags.closing_credit) {
+                if (amount_actual > 0) {
+                    const accounts = &self.forest.grooves.accounts;
+                    accounts.objects_cache.record_scope_restore(dr_account);
+                    const dr_slot = accounts.objects.table_mutable.put_slot(dr_account);
+                    accounts.objects_cache.record_scope_restore(cr_account);
+                    const cr_slot = accounts.objects.table_mutable.put_slot(cr_account);
+                    if (t.flags.pending) {
+                        dr_account.debits_pending += amount_actual;
+                        dr_slot.debits_pending += amount_actual;
+                        cr_account.credits_pending += amount_actual;
+                        cr_slot.credits_pending += amount_actual;
+                    } else {
+                        dr_account.debits_posted += amount_actual;
+                        dr_slot.debits_posted += amount_actual;
+                        cr_account.credits_posted += amount_actual;
+                        cr_slot.credits_posted += amount_actual;
+                    }
+                }
+                self.account_event(.{
+                    .timestamp_event = timestamp_actual,
+                    .dr_account = dr_account,
+                    .cr_account = cr_account,
+                    .transfer_flags = t.flags,
+                    .transfer_pending_status = if (t.flags.pending) .pending else .none,
+                    .transfer_pending = null,
+                    .amount_requested = t.amount,
+                    .amount = amount_actual,
+                });
             } else {
-                dr_account_new.debits_posted += amount_actual;
-                cr_account_new.credits_posted += amount_actual;
-            }
+                var dr_account_new = dr_account.*;
+                var cr_account_new = cr_account.*;
+                if (t.flags.pending) {
+                    dr_account_new.debits_pending += amount_actual;
+                    cr_account_new.credits_pending += amount_actual;
+                } else {
+                    dr_account_new.debits_posted += amount_actual;
+                    cr_account_new.credits_posted += amount_actual;
+                }
+                if (t.flags.closing_debit) dr_account_new.flags.closed = true;
+                if (t.flags.closing_credit) cr_account_new.flags.closed = true;
 
-            // Closing accounts:
-            assert(!dr_account_new.flags.closed);
-            assert(!cr_account_new.flags.closed);
-            if (t.flags.closing_debit) dr_account_new.flags.closed = true;
-            if (t.flags.closing_credit) cr_account_new.flags.closed = true;
+                const dr_updated = amount_actual > 0 or dr_account_new.flags.closed;
+                assert(dr_updated == !stdx.equal_bytes(Account, dr_account, &dr_account_new));
+                if (dr_updated) {
+                    self.forest.grooves.accounts.update_cached(dr_account, &dr_account_new);
+                }
 
-            const dr_updated = amount_actual > 0 or dr_account_new.flags.closed;
-            assert(dr_updated == !stdx.equal_bytes(Account, &dr_account, &dr_account_new));
-            if (dr_updated) {
-                self.forest.grooves.accounts.update(.{
-                    .old = &dr_account,
-                    .new = &dr_account_new,
+                const cr_updated = amount_actual > 0 or cr_account_new.flags.closed;
+                assert(cr_updated == !stdx.equal_bytes(Account, cr_account, &cr_account_new));
+                if (cr_updated) {
+                    self.forest.grooves.accounts.update_cached(cr_account, &cr_account_new);
+                }
+
+                self.account_event(.{
+                    .timestamp_event = timestamp_actual,
+                    .dr_account = &dr_account_new,
+                    .cr_account = &cr_account_new,
+                    .transfer_flags = t.flags,
+                    .transfer_pending_status = if (t.flags.pending) .pending else .none,
+                    .transfer_pending = null,
+                    .amount_requested = t.amount,
+                    .amount = amount_actual,
                 });
             }
-
-            const cr_updated = amount_actual > 0 or cr_account_new.flags.closed;
-            assert(cr_updated == !stdx.equal_bytes(Account, &cr_account, &cr_account_new));
-            if (cr_updated) {
-                self.forest.grooves.accounts.update(.{
-                    .old = &cr_account,
-                    .new = &cr_account_new,
-                });
-            }
-
-            self.account_event(.{
-                .timestamp_event = timestamp_actual,
-                .dr_account = &dr_account_new,
-                .cr_account = &cr_account_new,
-                .transfer_flags = t.flags,
-                .transfer_pending_status = if (t.flags.pending) .pending else .none,
-                .transfer_pending = null,
-                .amount_requested = t.amount,
-                .amount = amount_actual,
-            });
 
             if (t.timeout > 0) {
                 assert(t.flags.pending);
@@ -4474,6 +4505,13 @@ pub fn StateMachineType(comptime Storage: type) type {
 
         inline fn get_account(self: *const StateMachine, id: u128) ?Account {
             return switch (self.forest.grooves.accounts.get(id)) {
+                .found_object => |object| object,
+                .not_found => null,
+            };
+        }
+
+        inline fn get_account_ptr(self: *const StateMachine, id: u128) ?*Account {
+            return switch (self.forest.grooves.accounts.get_ptr(id)) {
                 .found_object => |object| object,
                 .not_found => null,
             };

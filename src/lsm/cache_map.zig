@@ -154,6 +154,13 @@ pub fn CacheMapType(
             return self.get(key) != null;
         }
 
+        pub inline fn record_scope_restore(self: *CacheMap, existing: *const Value) void {
+            assert(!tombstone(existing));
+            if (self.scope_is_active) {
+                self.scope_rollback_log.appendAssumeCapacity(.{ .restore = existing.* });
+            }
+        }
+
         pub fn get(self: *const CacheMap, key: Key) ?*Value {
             return (if (self.cache) |*cache| cache.get(key) else null) orelse stash: {
                 if (self.stash.getKeyPtr(tombstone_from_key(key))) |object| {
@@ -191,6 +198,21 @@ pub fn CacheMapType(
 
         pub fn cache_entries_max(self: *const CacheMap) u64 {
             return self.options.cache_value_count_max;
+        }
+
+        /// Updates an existing non-tombstone entry returned by `get()` in place without
+        /// re-hashing or re-searching the cache/stash.
+        pub inline fn update_existing(
+            self: *CacheMap,
+            existing: *Value,
+            new: *const Value,
+        ) void {
+            assert(key_from_value(existing) == key_from_value(new));
+            assert(!tombstone(existing) and !tombstone(new));
+            if (self.scope_is_active) {
+                self.scope_rollback_log.appendAssumeCapacity(.{ .restore = existing.* });
+            }
+            existing.* = new.*;
         }
 
         pub fn upsert(self: *CacheMap, value: *const Value) void {
