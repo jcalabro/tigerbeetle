@@ -154,6 +154,51 @@ pub fn CacheMapType(
             return self.get(key) != null;
         }
 
+        pub inline fn prefetch_key(
+            self: *const CacheMap,
+            key: Key,
+            comptime rw: std.builtin.PrefetchOptions.Rw,
+        ) void {
+            if (self.cache) |*cache| {
+                cache.prefetch_key(key);
+                return;
+            }
+            const it = self.stash.keyIterator();
+            if (it.len == 0) return;
+            const h = stdx.hash_inline(key);
+            const idx: usize = @truncate(h & (it.len - 1));
+            @prefetch(&it.metadata[idx], .{ .rw = rw, .locality = 1, .cache = .data });
+        }
+
+        pub inline fn prefetch_value(
+            self: *const CacheMap,
+            key: Key,
+            comptime rw: std.builtin.PrefetchOptions.Rw,
+        ) void {
+            if (self.cache) |*cache| {
+                cache.prefetch_value(key, rw);
+                return;
+            }
+            if (rw == .write) {
+                const it = self.stash.keyIterator();
+                if (it.len == 0) return;
+                const mask = it.len - 1;
+                const h = stdx.hash_inline(key);
+                var idx: usize = @truncate(h & mask);
+                // Probe the L1-hot metadata to prefetch the actual target insertion slot
+                // (avoiding wasted RFO prefetches on colliding occupied slots).
+                inline for (0..8) |_| {
+                    if (!it.metadata[idx].isUsed()) break;
+                    idx = (idx + 1) & mask;
+                }
+                const slot_ptr: [*]const u8 = @ptrCast(&it.items[idx]);
+                @prefetch(slot_ptr, .{ .rw = .write, .locality = 1, .cache = .data });
+                if (comptime @sizeOf(Value) > 64) {
+                    @prefetch(slot_ptr + 64, .{ .rw = .write, .locality = 1, .cache = .data });
+                }
+            }
+        }
+
         pub fn get(self: *const CacheMap, key: Key) ?*Value {
             return (if (self.cache) |*cache| cache.get(key) else null) orelse stash: {
                 if (self.stash.getKeyPtr(tombstone_from_key(key))) |object| {

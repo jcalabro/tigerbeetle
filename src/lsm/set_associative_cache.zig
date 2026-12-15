@@ -238,6 +238,32 @@ pub fn SetAssociativeCacheType(
             }
         }
 
+        pub inline fn prefetch_key(self: *const SetAssociativeCache, key: Key) void {
+            const entropy = hash(key);
+            const index = fastrange(entropy, self.sets);
+            const offset = index * layout.ways;
+            @prefetch(&self.tags[offset], .{ .rw = .read, .locality = 3, .cache = .data });
+            @prefetch(self.counts.word(offset), .{ .rw = .read, .locality = 3, .cache = .data });
+        }
+
+        /// Second-stage prefetch: assumes `prefetch_key(key)` has already brought `tags` into L1,
+        /// locates the matching way without branching over all ways, and prefetches the value line(s).
+        pub inline fn prefetch_value(
+            self: *const SetAssociativeCache,
+            key: Key,
+            comptime rw: std.builtin.PrefetchOptions.Rw,
+        ) void {
+            const set = self.associate(key);
+            const ways: Ways = search_tags(set.tags, set.tag);
+            if (ways == 0) return;
+            const way = @ctz(ways);
+            const val_ptr: [*]const u8 = @ptrCast(&set.values[way]);
+            @prefetch(val_ptr, .{ .rw = rw, .locality = 3, .cache = .data });
+            if (comptime @sizeOf(Value) > 64) {
+                @prefetch(val_ptr + 64, .{ .rw = rw, .locality = 3, .cache = .data });
+            }
+        }
+
         pub fn get(self: *const SetAssociativeCache, key: Key) ?*align(value_alignment) Value {
             const index = self.get_index(key) orelse return null;
             return @alignCast(&self.values[index]);

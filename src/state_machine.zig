@@ -1395,7 +1395,14 @@ pub fn StateMachineType(comptime Storage: type) type {
                 Transfer,
                 self.prefetch_input.?,
             );
-            for (transfers) |*t| {
+            const prefetch_distance = 8;
+            for (transfers, 0..) |*t, i| {
+                if (i + prefetch_distance < transfers.len) {
+                    self.forest.grooves.transfers.objects_cache.prefetch_key(
+                        transfers[i + prefetch_distance].id,
+                        .read,
+                    );
+                }
                 self.forest.grooves.transfers.prefetch_enqueue(.{ .id = t.id });
 
                 if (t.flags.post_pending_transfer or t.flags.void_pending_transfer) {
@@ -1433,7 +1440,35 @@ pub fn StateMachineType(comptime Storage: type) type {
                 Transfer,
                 self.prefetch_input.?,
             );
-            for (transfers) |*t| {
+            const prefetch_stage1 = 16;
+            const prefetch_stage2 = 6;
+            for (transfers, 0..) |*t, i| {
+                if (i + prefetch_stage1 < transfers.len) {
+                    const ahead = &transfers[i + prefetch_stage1];
+                    if (!ahead.flags.post_pending_transfer and !ahead.flags.void_pending_transfer) {
+                        self.forest.grooves.accounts.objects_cache.prefetch_key(
+                            ahead.debit_account_id,
+                            .read,
+                        );
+                        self.forest.grooves.accounts.objects_cache.prefetch_key(
+                            ahead.credit_account_id,
+                            .read,
+                        );
+                    }
+                }
+                if (i + prefetch_stage2 < transfers.len) {
+                    const ahead = &transfers[i + prefetch_stage2];
+                    if (!ahead.flags.post_pending_transfer and !ahead.flags.void_pending_transfer) {
+                        self.forest.grooves.accounts.objects_cache.prefetch_value(
+                            ahead.debit_account_id,
+                            .read,
+                        );
+                        self.forest.grooves.accounts.objects_cache.prefetch_value(
+                            ahead.credit_account_id,
+                            .read,
+                        );
+                    }
+                }
                 if (t.flags.post_pending_transfer or t.flags.void_pending_transfer) {
                     if (self.get_transfer(t.pending_id)) |p| {
                         // The `transfers_pending` prefetch isn't run yet,
@@ -3006,7 +3041,41 @@ pub fn StateMachineType(comptime Storage: type) type {
             // The first event determines the batch behavior for
             // importing events with past timestamp.
             const batch_imported = events.len > 0 and events[0].flags.imported;
+            const prefetch_stage1 = 16;
+            const prefetch_stage2 = 6;
             for (events, 0..) |*event, index| {
+                if (comptime operation == .create_transfers or
+                    operation == .deprecated_create_transfers_sparse or
+                    operation == .deprecated_create_transfers_unbatched)
+                {
+                    if (index + prefetch_stage1 < events.len) {
+                        const ahead = &events[index + prefetch_stage1];
+                        self.forest.grooves.transfers.objects_cache.prefetch_key(ahead.id, .write);
+                        self.forest.grooves.accounts.objects_cache.prefetch_key(
+                            ahead.debit_account_id,
+                            .read,
+                        );
+                        self.forest.grooves.accounts.objects_cache.prefetch_key(
+                            ahead.credit_account_id,
+                            .read,
+                        );
+                    }
+                    if (index + prefetch_stage2 < events.len) {
+                        const ahead = &events[index + prefetch_stage2];
+                        self.forest.grooves.transfers.objects_cache.prefetch_value(
+                            ahead.id,
+                            .write,
+                        );
+                        self.forest.grooves.accounts.objects_cache.prefetch_value(
+                            ahead.debit_account_id,
+                            .write,
+                        );
+                        self.forest.grooves.accounts.objects_cache.prefetch_value(
+                            ahead.credit_account_id,
+                            .write,
+                        );
+                    }
+                }
                 const result_status, const timestamp_actual = result: {
                     const timestamp_event = timestamp - events.len + index + 1;
                     assert(TimestampRange.valid(timestamp_event));
