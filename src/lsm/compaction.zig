@@ -1584,6 +1584,41 @@ pub fn CompactionType(comptime Tree: type, comptime Storage: type) type {
             const values_target = compaction.table_builder
                 .value_block_values()[compaction.table_builder.value_count..];
 
+            if (values_source_a) |iterator| {
+                if (iterator.single_stream_slice()) |slice_full| {
+                    if (slice_full.len > 0) {
+                        const slice_a = slice_full[0..@min(slice_full.len, budget_immutable)];
+                        const result: MergeResult = if (values_source_b == null) blk: {
+                            if (compaction.drop_tombstones) {
+                                const copy_result =
+                                    values_copy_drop_tombstones(values_target, slice_a);
+                                break :blk .{
+                                    .consumed_a = copy_result.consumed,
+                                    .consumed_b = 0,
+                                    .dropped = copy_result.dropped,
+                                    .produced = copy_result.produced,
+                                };
+                            } else {
+                                const consumed = values_copy(values_target, slice_a);
+                                break :blk .{
+                                    .consumed_a = consumed,
+                                    .consumed_b = 0,
+                                    .dropped = 0,
+                                    .produced = consumed,
+                                };
+                            }
+                        } else values_merge(
+                            values_target,
+                            slice_a,
+                            values_source_b.?,
+                            compaction.drop_tombstones,
+                        );
+                        iterator.single_stream_consume(result.consumed_a);
+                        return result;
+                    }
+                }
+            }
+
             // Do the actual merge from inputs to the output (table builder).
             const merge_result: MergeResult = if (values_source_a == null) blk: {
                 const consumed = values_copy(values_target, values_source_b.?);

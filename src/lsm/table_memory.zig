@@ -263,7 +263,37 @@ pub fn TableMemoryType(comptime Table: type) type {
                     merge_context.streams[0..merge_context.streams_count],
                 );
 
-                iterator.load_tree();
+                if (iterator.streams_count > 1) {
+                    iterator.load_tree();
+                }
+            }
+
+            /// When the iterator wraps a single ascending, unbounded sorted run, return its
+            /// remaining slice directly so callers can bypass the tournament tree and dedup loop.
+            pub inline fn single_stream_slice(iterator: *const ImmutableTableIterator) ?[]const Value {
+                iterator.assert_not_moved();
+                if (iterator.streams_count == 1 and
+                    iterator.tournament_tree == null and
+                    iterator.direction == .ascending and
+                    iterator.end_key == null and
+                    iterator.ready == null and
+                    iterator.candidate == null)
+                {
+                    return iterator.streams[0];
+                }
+                return null;
+            }
+
+            pub inline fn single_stream_consume(iterator: *ImmutableTableIterator, consumed: u32) void {
+                iterator.assert_not_moved();
+                assert(iterator.streams_count == 1);
+                assert(iterator.tournament_tree == null);
+                assert(iterator.ready == null and iterator.candidate == null);
+                assert(consumed <= iterator.streams[0].len);
+
+                iterator.streams[0] = iterator.streams[0][consumed..];
+                iterator.counters.out += consumed;
+                if (iterator.streams[0].len == 0) iterator.end_reached = true;
             }
 
             pub fn count_max(iterator: *const ImmutableTableIterator) u32 {
