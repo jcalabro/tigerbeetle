@@ -71,14 +71,27 @@ fn radix_sort(
     var diff: Key = 0;
     var prev_key: Key = first_key;
     var is_sorted = true;
+    var lo64_sorted = comptime (@bitSizeOf(Key) > 64);
     for (values[1..]) |*value| {
         const key = key_from_value(value);
         diff |= key ^ first_key;
         if (key < prev_key) is_sorted = false;
+        if (comptime @bitSizeOf(Key) > 64) {
+            if (@as(u64, @truncate(key)) < @as(u64, @truncate(prev_key))) {
+                lo64_sorted = false;
+            }
+        }
         prev_key = key;
-        if (!is_sorted and diff == std.math.maxInt(Key)) break;
+        if (!is_sorted and !lo64_sorted and diff == std.math.maxInt(Key)) break;
     }
     if (is_sorted) return;
+
+    if (comptime @bitSizeOf(Key) > 64) {
+        if (lo64_sorted) {
+            const aligned_lo_bits = 64 - (64 % radix_bits);
+            diff &= ~((@as(Key, 1) << aligned_lo_bits) - 1);
+        }
+    }
 
     var active_mask: u32 = 0;
     inline for (0..radix_passes) |pass| {
@@ -207,14 +220,28 @@ fn radix_sort_byte_fused(
     var diff: Key = 0;
     var prev_key: Key = first_key;
     var is_sorted = true;
+    var lo64_sorted = comptime (@bitSizeOf(Key) > 64);
     for (values[1..]) |*value| {
         const key = key_from_value(value);
         diff |= key ^ first_key;
         if (key < prev_key) is_sorted = false;
+        if (comptime @bitSizeOf(Key) > 64) {
+            if (@as(u64, @truncate(key)) < @as(u64, @truncate(prev_key))) {
+                lo64_sorted = false;
+            }
+        }
         prev_key = key;
         histograms[0][@as(u8, @truncate(key))] +%= 1;
     }
     if (is_sorted) return;
+
+    // If the low 64 bits (e.g. CompositeKey timestamps) are already monotonically
+    // non-decreasing, a stable sort over only the upper bits preserves their order.
+    if (comptime @bitSizeOf(Key) > 64) {
+        if (lo64_sorted) {
+            diff &= ~@as(Key, std.math.maxInt(u64));
+        }
+    }
 
     var active_mask: u32 = 0;
     const diff_bytes: KeyBytes = @bitCast(diff);
