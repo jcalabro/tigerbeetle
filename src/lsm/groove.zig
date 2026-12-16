@@ -942,7 +942,9 @@ pub fn GrooveType(
             maybe(groove.prefetch_keys.count() == 0);
 
             groove.prefetch_snapshot = snapshot_target;
-            groove.prefetch_keys.clearRetainingCapacity();
+            if (groove.prefetch_keys.count() > 0) {
+                groove.prefetch_keys.clearRetainingCapacity();
+            }
         }
 
         /// Must be called after the state machine finishes prefetching.
@@ -962,6 +964,44 @@ pub fn GrooveType(
             groove: *Groove,
             key: UniqueKey,
         ) void {
+            // When `!constants.verify`, `prefetch_keys` is only needed to deduplicate and drive
+            // async LSM lookups (plus non-primary `indirect_lookup`). Skip inserting primary keys
+            // that are already resolved in cache or outside the tree's key range.
+            if (comptime !constants.verify) {
+                switch (key) {
+                    inline else => |value, field| {
+                        if (comptime is_primary_key(field)) {
+                            if (field == .timestamp) {
+                                if (!TimestampRange.valid(value)) return;
+                                if (groove.objects_cache.has(value)) return;
+                                if (!groove.objects.key_range_contains(
+                                    groove.prefetch_snapshot.?,
+                                    value,
+                                )) return;
+                            } else {
+                                if (value == 0) return;
+                                switch (groove.objects_cache.get_or_tombstone(value)) {
+                                    .found => |object| {
+                                        if (groove_options.primary_key_orphaned and
+                                            object.timestamp == 0) return;
+                                        assert(TimestampRange.valid(object.timestamp));
+                                        return;
+                                    },
+                                    .tombstone => return,
+                                    .not_found => {},
+                                }
+                                const Tree = @FieldType(IndexTrees, @tagName(field));
+                                const tree: *Tree = &@field(groove.indexes, @tagName(field));
+                                if (!tree.key_range_contains(
+                                    groove.prefetch_snapshot.?,
+                                    value,
+                                )) return;
+                            }
+                        }
+                    },
+                }
+            }
+
             const entry = groove.prefetch_keys.getOrPutAssumeCapacity(key);
             // No need to check again if the key is already enqueued for prefetching.
             if (entry.found_existing) {
