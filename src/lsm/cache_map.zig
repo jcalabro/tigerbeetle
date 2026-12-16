@@ -34,8 +34,6 @@ pub fn CacheMapType(
     return struct {
         const CacheMap = @This();
 
-        const map_load_percentage_max = 50;
-
         pub const Cache = SetAssociativeCacheType(
             Key,
             Value,
@@ -44,28 +42,232 @@ pub fn CacheMapType(
             .{},
         );
 
-        pub const Map = std.HashMapUnmanaged(
-            Value,
-            void,
-            struct {
-                pub inline fn eql(_: @This(), a: Value, b: Value) bool {
-                    return key_from_value(&a) == key_from_value(&b);
-                }
+        pub const Map = struct {
+            const Slot = packed struct(u32) {
+                tag: u8,
+                index: u24,
+            };
+            const empty_slot: Slot = .{ .tag = 0, .index = 0 };
 
-                pub inline fn hash(_: @This(), value: Value) u64 {
-                    return stdx.hash_inline(key_from_value(&value));
-                }
-            },
-            map_load_percentage_max,
-        );
+            slots: []Slot = &.{},
+            values: []Value = &.{},
+            len: u32 = 0,
 
-        const KeyAdapter = struct {
-            pub inline fn eql(_: @This(), key: Key, value: Value) bool {
-                return key == key_from_value(&value);
+            inline fn tag_from_hash(h: u64) u8 {
+                const t: u8 = @truncate(h >> 56);
+                return if (t == 0) 1 else t;
             }
 
-            pub inline fn hash(_: @This(), key: Key) u64 {
-                return stdx.hash_inline(key);
+            pub fn ensureTotalCapacity(
+                self: *Map,
+                allocator: std.mem.Allocator,
+                max_count: u32,
+            ) !void {
+                assert(self.slots.len == 0);
+                assert(max_count > 0);
+                assert(max_count <= std.math.maxInt(u24));
+
+                const slot_count = std.math.ceilPowerOfTwoAssert(
+                    usize,
+                    @max(8, @as(usize, max_count) * 2),
+                );
+                const slots = try allocator.alloc(Slot, slot_count);
+                errdefer allocator.free(slots);
+                @memset(slots, empty_slot);
+
+                const values = try allocator.alloc(Value, max_count);
+                errdefer allocator.free(values);
+
+                self.* = .{
+                    .slots = slots,
+                    .values = values,
+                    .len = 0,
+                };
+            }
+
+            pub fn deinit(self: *Map, allocator: std.mem.Allocator) void {
+                allocator.free(self.values);
+                allocator.free(self.slots);
+                self.* = .{};
+            }
+
+            pub fn count(self: *const Map) u32 {
+                return self.len;
+            }
+
+            pub fn clearRetainingCapacity(self: *Map) void {
+                if (self.len == 0) return;
+                @memset(self.slots, empty_slot);
+                self.len = 0;
+            }
+
+            pub inline fn prefetch_slot(
+                self: *const Map,
+                key: Key,
+                comptime rw: std.builtin.PrefetchOptions.Rw,
+            ) void {
+                if (self.slots.len == 0) return;
+                const h = stdx.hash_inline(key);
+                const mask = self.slots.len - 1;
+                @prefetch(
+                    &self.slots[@as(usize, @truncate(h)) & mask],
+                    .{ .rw = rw, .locality = 1, .cache = .data },
+                );
+            }
+
+            pub inline fn getPtrByKey(self: *const Map, key: Key) ?*Value {
+                if (self.len == 0) return null;
+                const h = stdx.hash_inline(key);
+                const tag = tag_from_hash(h);
+                const mask = self.slots.len - 1;
+                var pos: usize = @as(usize, @truncate(h)) & mask;
+                while (true) {
+                    const slot = self.slots[pos];
+                    if (slot.tag == 0) return null;
+                    if (slot.tag == tag) {
+                        const ptr = &self.values[slot.index];
+                        if (key_from_value(ptr) == key) return ptr;
+                    }
+                    pos = (pos + 1) & mask;
+                }
+            }
+
+            pub fn getKey(self: *const Map, value: Value) ?Value {
+                const ptr = self.getPtrByKey(key_from_value(&value)) orelse return null;
+                return ptr.*;
+            }
+
+            pub inline fn insert_no_clobber(self: *Map, value: *const Value) void {
+                const key = key_from_value(value);
+                const h = stdx.hash_inline(key);
+                const tag = tag_from_hash(h);
+                const mask = self.slots.len - 1;
+                var pos: usize = @as(usize, @truncate(h)) & mask;
+                while (self.slots[pos].tag != 0) {
+                    if (constants.verify) {
+                        assert(key_from_value(&self.values[self.slots[pos].index]) != key);
+                    }
+                    pos = (pos + 1) & mask;
+                }
+                const idx = self.len;
+                assert(idx < self.values.len);
+                self.len = idx + 1;
+                self.slots[pos] = .{ .tag = tag, .index = @intCast(idx) };
+                self.values[idx] = value.*;
+            }
+
+            pub inline fn upsert(
+                self: *Map,
+                value: *const Value,
+                comptime return_old: bool,
+            ) if (return_old) ?Value else void {
+                const key = key_from_value(value);
+                const h = stdx.hash_inline(key);
+                const tag = tag_from_hash(h);
+                const mask = self.slots.len - 1;
+                var pos: usize = @as(usize, @truncate(h)) & mask;
+                while (true) {
+                    const slot = self.slots[pos];
+                    if (slot.tag == 0) {
+                        const idx = self.len;
+                        assert(idx < self.values.len);
+                        self.len = idx + 1;
+                        self.slots[pos] = .{ .tag = tag, .index = @intCast(idx) };
+                        self.values[idx] = value.*;
+                        return if (return_old) null else {};
+                    }
+                    if (slot.tag == tag) {
+                        const ptr = &self.values[slot.index];
+                        if (key_from_value(ptr) == key) {
+                            if (return_old) {
+                                const old = ptr.*;
+                                ptr.* = value.*;
+                                return old;
+                            } else {
+                                ptr.* = value.*;
+                                return;
+                            }
+                        }
+                    }
+                    pos = (pos + 1) & mask;
+                }
+            }
+
+            pub fn fetchRemoveByKey(self: *Map, key: Key) ?Value {
+                if (self.len == 0) return null;
+                const h = stdx.hash_inline(key);
+                const tag = tag_from_hash(h);
+                const mask = self.slots.len - 1;
+                var pos: usize = @as(usize, @truncate(h)) & mask;
+                while (true) {
+                    const slot = self.slots[pos];
+                    if (slot.tag == 0) return null;
+                    if (slot.tag == tag) {
+                        const removed_idx: u32 = slot.index;
+                        const ptr = &self.values[removed_idx];
+                        if (key_from_value(ptr) == key) {
+                            const removed_value = ptr.*;
+
+                            // Linear-probing backward-shift deletion (no tombstones).
+                            var hole = pos;
+                            var curr = (hole + 1) & mask;
+                            while (true) {
+                                const curr_slot = self.slots[curr];
+                                if (curr_slot.tag == 0) {
+                                    self.slots[hole] = empty_slot;
+                                    break;
+                                }
+                                const curr_key = key_from_value(&self.values[curr_slot.index]);
+                                const ideal =
+                                    @as(usize, @truncate(stdx.hash_inline(curr_key))) & mask;
+                                if (((hole -% ideal) & mask) < ((curr -% ideal) & mask)) {
+                                    self.slots[hole] = curr_slot;
+                                    hole = curr;
+                                }
+                                curr = (curr + 1) & mask;
+                            }
+
+                            const last_idx = self.len - 1;
+                            self.len = last_idx;
+                            if (removed_idx != last_idx) {
+                                const moved = self.values[last_idx];
+                                self.values[removed_idx] = moved;
+                                const moved_key = key_from_value(&moved);
+                                const moved_h = stdx.hash_inline(moved_key);
+                                const moved_tag = tag_from_hash(moved_h);
+                                var p: usize = @as(usize, @truncate(moved_h)) & mask;
+                                while (true) {
+                                    const s = self.slots[p];
+                                    assert(s.tag != 0);
+                                    if (s.tag == moved_tag and s.index == last_idx) {
+                                        self.slots[p].index = @intCast(removed_idx);
+                                        break;
+                                    }
+                                    p = (p + 1) & mask;
+                                }
+                            }
+
+                            return removed_value;
+                        }
+                    }
+                    pos = (pos + 1) & mask;
+                }
+            }
+
+            pub const KeyIterator = struct {
+                slice: []const Value,
+                index: usize = 0,
+
+                pub fn next(it: *KeyIterator) ?*const Value {
+                    if (it.index >= it.slice.len) return null;
+                    const ptr = &it.slice[it.index];
+                    it.index += 1;
+                    return ptr;
+                }
+            };
+
+            pub fn keyIterator(self: *const Map) KeyIterator {
+                return .{ .slice = self.values[0..self.len] };
             }
         };
 
@@ -193,11 +395,7 @@ pub fn CacheMapType(
                 cache.prefetch_key(key);
                 return;
             }
-            const it = self.stash.keyIterator();
-            if (it.len == 0) return;
-            const h = stdx.hash_inline(key);
-            const idx: usize = @truncate(h & (it.len - 1));
-            @prefetch(&it.metadata[idx], .{ .rw = rw, .locality = 1, .cache = .data });
+            self.stash.prefetch_slot(key, rw);
         }
 
         pub inline fn prefetch_value(
@@ -207,25 +405,6 @@ pub fn CacheMapType(
         ) void {
             if (self.cache) |*cache| {
                 cache.prefetch_value(key, rw);
-                return;
-            }
-            if (rw == .write) {
-                const it = self.stash.keyIterator();
-                if (it.len == 0) return;
-                const mask = it.len - 1;
-                const h = stdx.hash_inline(key);
-                var idx: usize = @truncate(h & mask);
-                // Probe the L1-hot metadata to prefetch the actual target insertion slot
-                // (avoiding wasted RFO prefetches on colliding occupied slots).
-                inline for (0..8) |_| {
-                    if (!it.metadata[idx].isUsed()) break;
-                    idx = (idx + 1) & mask;
-                }
-                const slot_ptr: [*]const u8 = @ptrCast(&it.items[idx]);
-                @prefetch(slot_ptr, .{ .rw = .write, .locality = 1, .cache = .data });
-                if (comptime @sizeOf(Value) > 64) {
-                    @prefetch(slot_ptr + 64, .{ .rw = .write, .locality = 1, .cache = .data });
-                }
             }
         }
 
@@ -239,7 +418,7 @@ pub fn CacheMapType(
         pub fn get(self: *const CacheMap, key: Key) ?*Value {
             return (if (self.cache) |*cache| cache.get(key) else null) orelse stash: {
                 if (!self.stash_might_contain(key)) break :stash null;
-                if (self.stash.getKeyPtrAdapted(key, KeyAdapter{})) |object| {
+                if (self.stash.getPtrByKey(key)) |object| {
                     // Deleted keys are represented as tombstones in the stash.
                     break :stash if (tombstone(object)) null else object;
                 }
@@ -258,7 +437,7 @@ pub fn CacheMapType(
                 }
             }
             if (!self.stash_might_contain(key)) return .not_found;
-            if (self.stash.getKeyPtrAdapted(key, KeyAdapter{})) |object| {
+            if (self.stash.getPtrByKey(key)) |object| {
                 // Deleted keys are represented as tombstones in the stash.
                 return if (tombstone(object)) .tombstone else .{ .found = object };
             }
@@ -297,15 +476,11 @@ pub fn CacheMapType(
                 defer assert(self.stash.count() <= self.options.stash_value_count_max);
                 const key = key_from_value(value);
                 if (!self.stash_might_contain(key)) {
-                    self.stash.putAssumeCapacityNoClobber(value.*, {});
+                    self.stash.insert_no_clobber(value);
                     self.stash_bounds_include(key);
                     return;
                 }
-                const gop = self.stash.getOrPutAssumeCapacityAdapted(
-                    key,
-                    KeyAdapter{},
-                );
-                gop.key_ptr.* = value.*;
+                self.stash.upsert(value, false);
                 return;
             }
 
@@ -380,20 +555,11 @@ pub fn CacheMapType(
             defer assert(self.stash.count() <= self.options.stash_value_count_max);
             const key = key_from_value(value);
             if (!self.stash_might_contain(key)) {
-                self.stash.putAssumeCapacityNoClobber(value.*, {});
+                self.stash.insert_no_clobber(value);
                 self.stash_bounds_include(key);
                 return null;
             }
-            // Using `getOrPutAssumeCapacity` instead of `putAssumeCapacity` is
-            // critical, since we use HashMaps with no Value, `putAssumeCapacity`
-            // _will not_ clobber the existing value.
-            const gop = self.stash.getOrPutAssumeCapacity(value.*);
-            defer gop.key_ptr.* = value.*;
-
-            return if (gop.found_existing)
-                gop.key_ptr.*
-            else
-                null;
+            return self.stash.upsert(value, true);
         }
 
         /// Removes a key from cache, adding a tombstone to record the action.
@@ -419,11 +585,10 @@ pub fn CacheMapType(
                 // If the key exists in the stash, it will be replaced
                 // with a tombstone without increasing the stash count.
                 assert(self.stash.count() <= self.options.stash_value_count_max);
-                const entry = self.stash.getOrPutAssumeCapacity(tombstone_object);
-                defer entry.key_ptr.* = tombstone_object;
+                const removed = self.stash.upsert(&tombstone_object, true);
                 self.stash_bounds_include(key);
 
-                break :stash_removed if (entry.found_existing) entry.key_ptr.* else null;
+                break :stash_removed removed;
             };
 
             // Does not allow removing a key that is not in the cache.
@@ -443,9 +608,9 @@ pub fn CacheMapType(
         fn stash_remove(self: *CacheMap, key: Key) ?Value {
             assert(self.stash.count() <= self.options.stash_value_count_max);
             if (!self.stash_might_contain(key)) return null;
-            if (self.stash.fetchRemove(tombstone_from_key(key))) |kv| {
+            if (self.stash.fetchRemoveByKey(key)) |removed| {
                 if (self.stash.count() == 0) self.stash_bounds_reset();
-                return kv.key;
+                return removed;
             }
             return null;
         }

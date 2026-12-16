@@ -850,6 +850,22 @@ pub fn GrooveType(
 
         /// Gets a pointer to the object from the object cache without copying the object.
         pub inline fn get_ptr(groove: *const Groove, key: PrimaryKey) ObjectCachePtrResult {
+            if (comptime !is_primary_key(.timestamp)) {
+                const tree_key = &@field(groove.indexes, groove_options.primary_key);
+                const in_range = tree_key.key_range != null and
+                    tree_key.key_range.?.key_min <= key and
+                    key <= tree_key.key_range.?.key_max;
+                if (!in_range) {
+                    if (constants.verify) {
+                        assert(groove.objects_cache.get_or_tombstone(key) != .found);
+                        const prefetch_key = groove.prefetch_keys.get(
+                            @unionInit(UniqueKey, groove_options.primary_key, key),
+                        );
+                        assert(prefetch_key == null or prefetch_key.? == .not_found);
+                    }
+                    return .not_found;
+                }
+            }
             switch (groove.objects_cache.get_or_tombstone(key)) {
                 .found => |object| {
                     // Orphaned primary key.
@@ -1001,13 +1017,19 @@ pub fn GrooveType(
                         if (comptime is_primary_key(field)) {
                             if (field == .timestamp) {
                                 if (!TimestampRange.valid(value)) return;
-                                if (groove.objects_cache.has(value)) return;
                                 if (!groove.objects.key_range_contains(
                                     groove.prefetch_snapshot.?,
                                     value,
                                 )) return;
+                                if (groove.objects_cache.has(value)) return;
                             } else {
                                 if (value == 0) return;
+                                const Tree = @FieldType(IndexTrees, @tagName(field));
+                                const tree: *Tree = &@field(groove.indexes, @tagName(field));
+                                if (!tree.key_range_contains(
+                                    groove.prefetch_snapshot.?,
+                                    value,
+                                )) return;
                                 switch (groove.objects_cache.get_or_tombstone(value)) {
                                     .found => |object| {
                                         if (groove_options.primary_key_orphaned and
@@ -1018,12 +1040,6 @@ pub fn GrooveType(
                                     .tombstone => return,
                                     .not_found => {},
                                 }
-                                const Tree = @FieldType(IndexTrees, @tagName(field));
-                                const tree: *Tree = &@field(groove.indexes, @tagName(field));
-                                if (!tree.key_range_contains(
-                                    groove.prefetch_snapshot.?,
-                                    value,
-                                )) return;
                             }
                         }
                     },
