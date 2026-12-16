@@ -200,25 +200,35 @@ pub fn TournamentTreeType(comptime Key: type, contestants_max: comptime_int) typ
             b_id: u32,
             direction: Direction,
         ) bool {
-            // Pack (key, id) into a word-aligned wide unsigned integer so lexicographical
-            // comparison `(a_key < b_key) or (a_key == b_key and a_id < b_id)` compiles to a
-            // single `cmp`/`sbb` chain with zero cross-limb shifts and no separate equality check.
-            const shift = comptime if (@bitSizeOf(Key) >= 64) 64 else 32;
-            const WideKey = std.meta.Int(.unsigned, @bitSizeOf(Key) + shift);
-
             if (direction == .ascending) {
-                const a_wide: WideKey = (@as(WideKey, a_key) << shift) | a_id;
-                const b_wide: WideKey = (@as(WideKey, b_key) << shift) | b_id;
-                return a_wide < b_wide;
+                return pack(a_key, a_id) < pack(b_key, b_id);
             } else {
-                const a_wide: WideKey = (@as(WideKey, a_key) << shift) | ~a_id;
-                const b_wide: WideKey = (@as(WideKey, b_key) << shift) | ~b_id;
                 const b_is_sentinel: u1 = @intFromBool(b_id == Node.id_sentinel);
                 const a_is_sentinel: u1 = @intFromBool(a_id == Node.id_sentinel);
-                const key_wins: u1 = @intFromBool(a_wide > b_wide);
+                const key_wins: u1 = @intFromBool(pack(a_key, ~a_id) > pack(b_key, ~b_id));
                 return (b_is_sentinel | ((1 - a_is_sentinel) & key_wins)) == 1;
             }
         }
+
+        /// Packs (key, id) into a wide unsigned integer, so that the lexicographical comparison
+        /// `(a_key < b_key) or (a_key == b_key and a_id < b_id)` compiles to a single `cmp`/`sbb`
+        /// chain feeding the selects, with no separate equality check.
+        ///
+        /// The key and the id each stay aligned to machine words (no cross-limb shifts).
+        /// The wide integer is rounded up to a power of two, with the padding at the *bottom*:
+        /// LLVM legalizes e.g. u192 as u256 anyway, and folds constant-zero low limbs out of the
+        /// borrow chain, but not zero-extended high limbs.
+        const pack = struct {
+            const id_bits = if (@bitSizeOf(Key) >= 64) 64 else 32;
+            const wide_bits = std.math.ceilPowerOfTwoAssert(u16, @bitSizeOf(Key) + id_bits);
+            const WideKey = std.meta.Int(.unsigned, wide_bits);
+            const key_shift = wide_bits - @bitSizeOf(Key);
+            const id_shift = key_shift - id_bits;
+
+            inline fn pack(key: Key, id: u32) WideKey {
+                return (@as(WideKey, key) << key_shift) | (@as(WideKey, id) << id_shift);
+            }
+        }.pack;
     };
 }
 
