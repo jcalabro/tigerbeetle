@@ -973,13 +973,19 @@ pub fn GrooveType(
                         if (comptime is_primary_key(field)) {
                             if (field == .timestamp) {
                                 if (!TimestampRange.valid(value)) return;
-                                if (groove.objects_cache.has(value)) return;
                                 if (!groove.objects.key_range_contains(
                                     groove.prefetch_snapshot.?,
                                     value,
                                 )) return;
+                                if (groove.objects_cache.has(value)) return;
                             } else {
                                 if (value == 0) return;
+                                const Tree = @FieldType(IndexTrees, @tagName(field));
+                                const tree: *Tree = &@field(groove.indexes, @tagName(field));
+                                if (!tree.key_range_contains(
+                                    groove.prefetch_snapshot.?,
+                                    value,
+                                )) return;
                                 switch (groove.objects_cache.get_or_tombstone(value)) {
                                     .found => |object| {
                                         if (groove_options.primary_key_orphaned and
@@ -990,12 +996,6 @@ pub fn GrooveType(
                                     .tombstone => return,
                                     .not_found => {},
                                 }
-                                const Tree = @FieldType(IndexTrees, @tagName(field));
-                                const tree: *Tree = &@field(groove.indexes, @tagName(field));
-                                if (!tree.key_range_contains(
-                                    groove.prefetch_snapshot.?,
-                                    value,
-                                )) return;
                             }
                         }
                     },
