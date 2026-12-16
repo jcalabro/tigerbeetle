@@ -1163,9 +1163,21 @@ pub inline fn fastrange(word: u64, p: u64) u64 {
 }
 
 // For Zig 14.1 the compiler generates branchless code as is: https://godbolt.org/z/hc563WPKP
+// For u256, LLVM may emit a branch or SIMD<->GPR crossing; split into four GPR u64 selects.
 pub inline fn branchless_select(comptime T: type, flag: bool, a: T, b: T) T {
-    @branchHint(.unpredictable);
-    return if (flag) a else b;
+    if (comptime T == u256) {
+        const aw: [4]u64 = @bitCast(a);
+        const bw: [4]u64 = @bitCast(b);
+        return @bitCast([4]u64{
+            branchless_select(u64, flag, aw[0], bw[0]),
+            branchless_select(u64, flag, aw[1], bw[1]),
+            branchless_select(u64, flag, aw[2], bw[2]),
+            branchless_select(u64, flag, aw[3], bw[3]),
+        });
+    } else {
+        @branchHint(.unpredictable);
+        return if (flag) a else b;
+    }
 }
 
 const snap = Snap.snap_fn("src/stdx");
