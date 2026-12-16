@@ -86,6 +86,10 @@ pub fn CacheMapType(
         // When cache is null, the stash mirrors the mutable table.
         cache: ?Cache,
         stash: Map,
+        /// Conservative [min, max] key bounds of all entries currently in `stash`.
+        /// Empty when `stash.count() == 0` (`stash_key_min > stash_key_max`).
+        stash_key_min: Key = std.math.maxInt(Key),
+        stash_key_max: Key = std.math.minInt(Key),
 
         // Scopes allow you to perform operations on the CacheMap before either persisting or
         // discarding them.
@@ -140,7 +144,7 @@ pub fn CacheMapType(
             assert(self.stash.count() <= self.options.stash_value_count_max);
 
             if (self.cache) |*cache| cache.reset();
-            self.stash.clearRetainingCapacity();
+            if (self.stash.count() > 0) self.stash.clearRetainingCapacity();
 
             self.* = .{
                 .cache = self.cache,
@@ -150,15 +154,33 @@ pub fn CacheMapType(
             };
         }
 
+        inline fn stash_might_contain(self: *const CacheMap, key: Key) bool {
+            return self.stash.count() > 0 and
+                key >= self.stash_key_min and
+                key <= self.stash_key_max;
+        }
+
+        inline fn stash_bounds_reset(self: *CacheMap) void {
+            self.stash_key_min = std.math.maxInt(Key);
+            self.stash_key_max = std.math.minInt(Key);
+        }
+
+        inline fn stash_bounds_include(self: *CacheMap, key: Key) void {
+            self.stash_key_min = @min(self.stash_key_min, key);
+            self.stash_key_max = @max(self.stash_key_max, key);
+        }
+
         pub fn has(self: *const CacheMap, key: Key) bool {
             return self.get(key) != null;
         }
 
         pub fn get(self: *const CacheMap, key: Key) ?*Value {
             return (if (self.cache) |*cache| cache.get(key) else null) orelse stash: {
-                if (self.stash.getKeyPtr(tombstone_from_key(key))) |object| {
-                    // Deleted keys are represented as tombstones in the stash.
-                    break :stash if (tombstone(object)) null else object;
+                if (self.stash_might_contain(key)) {
+                    if (self.stash.getKeyPtr(tombstone_from_key(key))) |object| {
+                        // Deleted keys are represented as tombstones in the stash.
+                        break :stash if (tombstone(object)) null else object;
+                    }
                 }
                 break :stash null;
             };
@@ -174,9 +196,11 @@ pub fn CacheMapType(
                     return .{ .found = object };
                 }
             }
-            if (self.stash.getKeyPtr(tombstone_from_key(key))) |object| {
-                // Deleted keys are represented as tombstones in the stash.
-                return if (tombstone(object)) .tombstone else .{ .found = object };
+            if (self.stash_might_contain(key)) {
+                if (self.stash.getKeyPtr(tombstone_from_key(key))) |object| {
+                    // Deleted keys are represented as tombstones in the stash.
+                    return if (tombstone(object)) .tombstone else .{ .found = object };
+                }
             }
 
             return .not_found;
@@ -263,6 +287,12 @@ pub fn CacheMapType(
 
         fn stash_upsert(self: *CacheMap, value: *const Value) ?Value {
             defer assert(self.stash.count() <= self.options.stash_value_count_max);
+            const key = key_from_value(value);
+            if (!self.stash_might_contain(key)) {
+                self.stash.putAssumeCapacityNoClobber(value.*, {});
+                self.stash_bounds_include(key);
+                return null;
+            }
             // Using `getOrPutAssumeCapacity` instead of `putAssumeCapacity` is
             // critical, since we use HashMaps with no Value, `putAssumeCapacity`
             // _will not_ clobber the existing value.
@@ -300,6 +330,7 @@ pub fn CacheMapType(
                 assert(self.stash.count() <= self.options.stash_value_count_max);
                 const entry = self.stash.getOrPutAssumeCapacity(tombstone_object);
                 defer entry.key_ptr.* = tombstone_object;
+                self.stash_bounds_include(key);
 
                 break :stash_removed if (entry.found_existing) entry.key_ptr.* else null;
             };
@@ -320,10 +351,12 @@ pub fn CacheMapType(
 
         fn stash_remove(self: *CacheMap, key: Key) ?Value {
             assert(self.stash.count() <= self.options.stash_value_count_max);
-            return if (self.stash.fetchRemove(tombstone_from_key(key))) |kv|
-                kv.key
-            else
-                null;
+            if (!self.stash_might_contain(key)) return null;
+            if (self.stash.fetchRemove(tombstone_from_key(key))) |kv| {
+                if (self.stash.count() == 0) self.stash_bounds_reset();
+                return kv.key;
+            }
+            return null;
         }
 
         /// Start a new scope. Within a scope, changes can be persisted
@@ -389,7 +422,8 @@ pub fn CacheMapType(
             assert(self.scope_rollback_log.items.len == 0);
             assert(self.stash.count() <= self.options.stash_value_count_max);
 
-            self.stash.clearRetainingCapacity();
+            if (self.stash.count() > 0) self.stash.clearRetainingCapacity();
+            self.stash_bounds_reset();
         }
     };
 }
