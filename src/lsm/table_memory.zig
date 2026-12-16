@@ -863,14 +863,52 @@ pub fn TableMemoryType(comptime Table: type) type {
             assert(values.len == values_scratch.len);
             assert(index <= values.len);
 
-            stdx.radix_sort(Key, Value, key_from_value, values[index..], values_scratch[index..]);
+            const suffix = values[index..];
+            if (suffix.len == 0) return index;
 
-            // Deduplicate values in streaming fashion.
-            var dedup_sink = DedupSink.init(values[index..]);
-            for (values[index..]) |value| {
+            stdx.radix_sort(Key, Value, key_from_value, suffix, values_scratch[index..]);
+
+            if (comptime Table.usage == .general) {
+                // Branchless in-place deduplication (last value for each duplicate key wins).
+                var target_index: u32 = 0;
+                var prev_key = key_from_value(&suffix[0]);
+                for (suffix[1..], 1..) |*value, i| {
+                    const key = key_from_value(value);
+                    target_index += @intFromBool(key != prev_key);
+                    if (target_index != i) {
+                        suffix[target_index] = value.*;
+                    }
+                    prev_key = key;
+                }
+                const unique_count = target_index + 1;
+                if (constants.verify) {
+                    for (suffix[0 .. unique_count - 1], suffix[1..unique_count]) |*a, *b| {
+                        assert(key_from_value(a) < key_from_value(b));
+                    }
+                }
+                return index + unique_count;
+            }
+
+            // Secondary index fast path: skip copying when the sorted suffix has no duplicates.
+            var first_dup: usize = 1;
+            while (first_dup < suffix.len and
+                key_from_value(&suffix[first_dup - 1]) != key_from_value(&suffix[first_dup])) : (first_dup += 1)
+            {}
+            if (first_dup == suffix.len) {
+                if (constants.verify) {
+                    for (suffix[0 .. suffix.len - 1], suffix[1..]) |*a, *b| {
+                        assert(key_from_value(a) < key_from_value(b));
+                    }
+                }
+                return index + @as(u32, @intCast(suffix.len));
+            }
+
+            // Deduplicate values in streaming fashion from the first duplicate pair.
+            var dedup_sink = DedupSink.init(suffix[first_dup - 1 ..]);
+            for (suffix[first_dup - 1 ..]) |value| {
                 dedup_sink.push(value);
             }
-            const target_count = index + dedup_sink.finish();
+            const target_count = index + @as(u32, @intCast(first_dup - 1)) + dedup_sink.finish();
 
             return target_count;
         }
